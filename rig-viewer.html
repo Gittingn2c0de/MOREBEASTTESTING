@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>MS-Human-700 Anatomical Rig Viewer</title>
+    <meta
+      name="description"
+      content="Standalone Three.js forward kinematics viewer for the MS-Human-700 skeleton (80 bodies, 43 independent DOFs, 42 polynomial equalities, 700 muscle tendons)."
+    />
+  </head>
+  <body>
+    <div class="viewer-shell">
+      <header class="top-bar">
+        <div class="top-left">
+          <h1 class="viewer-title">MS-Human-700 Rig Viewer</h1>
+          <span id="rig-status-label" class="asset-status" data-state="debug">
+            SKELETON CORE ONLY · BONES GLB MISSING
+          </span>
+          <span id="viewer-metrics" class="metrics-text tabular-nums">
+            0 FPS · 0 calls · 0 tris
+          </span>
+        </div>
+
+        <div class="top-center">
+          <span id="hover-readout" class="hover-readout tabular-nums">Hover: none</span>
+          <span class="sep" aria-hidden="true">·</span>
+          <span id="selected-readout" class="hover-readout tabular-nums">Selected: knee_angle_r</span>
+        </div>
+
+        <div class="top-actions">
+          <button id="toggle-panel-btn" type="button" class="btn-ui" aria-expanded="true">
+            Hide Inspector
+          </button>
+          <button id="reset-pose-btn" type="button" class="btn-ui btn-primary">
+            Reset Pose
+          </button>
+        </div>
+      </header>
+
+      <div id="asset-banner" class="asset-banner" role="status">
+        <div id="asset-banner-text" class="banner-text">
+          Checking bone meshes and muscle tendon assets…
+        </div>
+        <div class="banner-loaders">
+          <label class="file-btn">
+            Load bones .glb
+            <input id="glb-file-input" type="file" accept=".glb,.gltf" hidden />
+          </label>
+          <label class="file-btn">
+            Load muscles .json
+            <input id="muscles-file-input" type="file" accept=".json,application/json" hidden />
+          </label>
+        </div>
+      </div>
+
+      <main class="workspace">
+        <aside id="inspector-panel" class="inspector-panel" aria-label="Kinematics and layer controls">
+          <section class="panel-block">
+            <h2 class="block-title">Display Layers</h2>
+            <div class="toggle-grid">
+              <label class="check-row">
+                <input id="toggle-bones" type="checkbox" checked />
+                <span>Bone Meshes</span>
+              </label>
+              <label class="check-row">
+                <input id="toggle-debug-rig" type="checkbox" checked />
+                <span>Skeleton Debug Rig</span>
+              </label>
+              <label class="check-row">
+                <input id="toggle-capsules" type="checkbox" />
+                <span>Skin Capsules (14)</span>
+              </label>
+              <label class="check-row">
+                <input id="toggle-muscles" type="checkbox" />
+                <span>Muscle Tendons (700)</span>
+              </label>
+              <label class="check-row">
+                <input id="toggle-axes" type="checkbox" checked />
+                <span>Selected Joint Axes</span>
+              </label>
+            </div>
+          </section>
+
+          <section class="panel-block">
+            <h2 class="block-title">Pose Presets &amp; Camera</h2>
+            <div class="preset-row">
+              <button type="button" class="preset-btn" data-pose="zero">Zero Pose</button>
+              <button type="button" class="preset-btn" data-pose="knee1">Knee R 1.0</button>
+              <button type="button" class="preset-btn" data-pose="knee2">Knee R 2.0</button>
+              <button type="button" class="preset-btn" data-pose="hipflex">Hip Flex R</button>
+              <button type="button" class="preset-btn" data-pose="stride">Stride</button>
+              <button type="button" class="preset-btn" data-cam="front">Cam +X</button>
+              <button type="button" class="preset-btn" data-cam="side">Cam Side</button>
+              <button type="button" class="preset-btn" data-cam="quarter">Cam 3/4</button>
+            </div>
+            <div id="talus-readout" class="kinematics-readout tabular-nums">
+              talus_r: (-0.066, -0.883, +0.076) m · bounds [-0.937, +0.792]
+            </div>
+            <div id="equality-warning" class="eq-warning" hidden></div>
+          </section>
+
+          <section class="panel-block dof-container">
+            <div class="block-header">
+              <h2 class="block-title">43 Independent DOFs</h2>
+              <span class="meta-muted tabular-nums">rad / m</span>
+            </div>
+            <div id="dof-groups" class="dof-groups"></div>
+          </section>
+
+          <footer class="viewer-footer">
+            MS-Human-700, LNS Group, Tsinghua · Apache-2.0
+          </footer>
+        </aside>
+
+        <section class="viewport-wrap">
+          <div id="viewport" class="viewport-canvas-host" aria-label="3D MS-Human-700 rig viewport"></div>
+          <div id="webgl-fallback" class="webgl-fallback" hidden>
+            WebGL rendering is unavailable or paused.
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="/harness/rigViewer.js"></script>
+  </body>
+</html>

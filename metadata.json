@@ -1,0 +1,6 @@
+{
+  "name": "Procedural Island Terrain",
+  "description": "Single-page Three.js procedural island terrain prototype with domain-warped simplex noise, heightfield hydrology, and atmospheric lighting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

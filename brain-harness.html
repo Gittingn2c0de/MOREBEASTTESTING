@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>BANC LIF Runtime Harness</title>
+    <meta
+      name="description"
+      content="Standalone Web Worker LIF brain simulation harness with 11 sensorimotor channels, lesion/shuffle controls, live output bars, and 5-second spike raster."
+    />
+  </head>
+  <body>
+    <div class="harness-shell">
+      <header class="telemetry-bar">
+        <div class="bar-left">
+          <h1 class="brand-title">BANC LIF Runtime</h1>
+          <span id="brain-source-label" class="source-indicator" data-source="synthetic">
+            SYNTHETIC BRAIN
+          </span>
+          <span id="control-state-summary" class="meta-text tabular-nums">
+            6,000 neurons · 0 edges
+          </span>
+        </div>
+
+        <div class="creature-tabs" role="tablist" aria-label="Active creature">
+          <button type="button" class="tab-btn" data-creature="0" aria-selected="true">Creature 0</button>
+          <button type="button" class="tab-btn" data-creature="1" aria-selected="false">Creature 1</button>
+          <button type="button" class="tab-btn" data-creature="2" aria-selected="false">Creature 2</button>
+        </div>
+
+        <div class="bar-actions">
+          <button id="freeze-btn" type="button" class="action-btn" aria-pressed="false">Pause</button>
+          <button id="reset-btn" type="button" class="action-btn action-btn-primary">Reset</button>
+        </div>
+      </header>
+
+      <main class="workspace-grid">
+        <aside class="control-column" aria-label="Sensor and experimental controls">
+          <section class="panel-section">
+            <h2 class="section-heading">Stimulus Presets</h2>
+            <div class="preset-grid">
+              <button type="button" class="preset-btn" data-preset="silence">Silence</button>
+              <button type="button" class="preset-btn" data-preset="obstacleL">Left Obstacle</button>
+              <button type="button" class="preset-btn" data-preset="obstacleR">Right Obstacle</button>
+              <button type="button" class="preset-btn" data-preset="goalBearingL">Goal Left</button>
+              <button type="button" class="preset-btn" data-preset="goalBearingR">Goal Right</button>
+              <button type="button" class="preset-btn" data-preset="symObstacles">Sym. Obstacles</button>
+              <button type="button" class="preset-btn" data-preset="forwardDrive">Forward Drive</button>
+              <button type="button" class="preset-btn" data-preset="waterHazard">Water / Steep</button>
+            </div>
+          </section>
+
+          <section class="panel-section">
+            <div class="section-head-row">
+              <h2 class="section-heading">Sensor Channels</h2>
+              <span class="meta-text tabular-nums">0.00 – 1.00</span>
+            </div>
+            <div id="sensor-sliders" class="slider-list"></div>
+          </section>
+
+          <section class="panel-section">
+            <h2 class="section-heading">Experimental Controls</h2>
+            <div class="toggle-stack">
+              <label class="toggle-row">
+                <input id="toggle-shuffled" type="checkbox" />
+                <span>Use Shuffled Network (<code>brain_shuffled.bin</code>)</span>
+              </label>
+              <label class="toggle-row">
+                <input id="toggle-noise" type="checkbox" checked />
+                <span>Background Resting Noise</span>
+              </label>
+            </div>
+            <div class="lesion-block">
+              <div class="sub-label">Lesion Descending Groups</div>
+              <div class="lesion-grid">
+                <label class="lesion-chip">
+                  <input type="checkbox" class="lesion-toggle" value="forward" />
+                  <span>forward</span>
+                </label>
+                <label class="lesion-chip">
+                  <input type="checkbox" class="lesion-toggle" value="turnL" />
+                  <span>turnL</span>
+                </label>
+                <label class="lesion-chip">
+                  <input type="checkbox" class="lesion-toggle" value="turnR" />
+                  <span>turnR</span>
+                </label>
+                <label class="lesion-chip">
+                  <input type="checkbox" class="lesion-toggle" value="stop" />
+                  <span>stop</span>
+                </label>
+              </div>
+            </div>
+          </section>
+        </aside>
+
+        <section class="stage-column" aria-label="Motor telemetry and spike raster">
+          <div class="kpi-strip">
+            <div class="kpi-card">
+              <div class="kpi-label">Command Speed</div>
+              <div class="kpi-value-row">
+                <span id="val-speed" class="kpi-value tabular-nums">0.00</span>
+                <span class="kpi-unit">m/s</span>
+              </div>
+              <div class="meter-track">
+                <div id="bar-speed" class="meter-fill meter-cyan" style="width: 0%"></div>
+              </div>
+            </div>
+
+            <div class="kpi-card">
+              <div class="kpi-label">Command Turn Rate (+L / −R)</div>
+              <div class="kpi-value-row">
+                <span id="val-turn" class="kpi-value tabular-nums">+0.00</span>
+                <span class="kpi-unit">rad/s</span>
+              </div>
+              <div class="meter-track meter-bipolar">
+                <div class="meter-centerline"></div>
+                <div id="bar-turn" class="meter-bipolar-fill" style="left: 50%; width: 0%"></div>
+              </div>
+            </div>
+
+            <div class="kpi-card">
+              <div class="kpi-label">Stop Latch</div>
+              <div class="kpi-value-row">
+                <span id="val-stop" class="kpi-value tabular-nums">CLEAR</span>
+                <span id="val-net-hz" class="kpi-unit tabular-nums">0.0 Hz net</span>
+              </div>
+              <div class="sub-metrics tabular-nums">
+                <span>Load: <strong id="val-load">0.00 ms</strong></span>
+                <span aria-hidden="true">·</span>
+                <span>Sim: <strong id="val-sim-time">0.0 s</strong></span>
+              </div>
+            </div>
+          </div>
+
+          <section class="rates-panel">
+            <div class="section-head-row">
+              <h2 class="section-heading">Descending Output Firing Rates (150 ms window)</h2>
+              <span class="meta-text tabular-nums">Model: Shiu et al. 2024 LIF (dt = 1 ms)</span>
+            </div>
+            <div class="rate-bars">
+              <div class="rate-row">
+                <span class="rate-name">forward (DNp09)</span>
+                <div class="meter-track"><div id="bar-rate-forward" class="meter-fill meter-cyan"></div></div>
+                <span id="val-rate-forward" class="rate-num tabular-nums">0.0 Hz</span>
+              </div>
+              <div class="rate-row">
+                <span class="rate-name">turnL (DNa02-L)</span>
+                <div class="meter-track"><div id="bar-rate-turnL" class="meter-fill meter-emerald"></div></div>
+                <span id="val-rate-turnL" class="rate-num tabular-nums">0.0 Hz</span>
+              </div>
+              <div class="rate-row">
+                <span class="rate-name">turnR (DNa02-R)</span>
+                <div class="meter-track"><div id="bar-rate-turnR" class="meter-fill meter-amber"></div></div>
+                <span id="val-rate-turnR" class="rate-num tabular-nums">0.0 Hz</span>
+              </div>
+              <div class="rate-row">
+                <span class="rate-name">stop (MDN)</span>
+                <div class="meter-track"><div id="bar-rate-stop" class="meter-fill meter-rose"></div></div>
+                <span id="val-rate-stop" class="rate-num tabular-nums">0.0 Hz</span>
+              </div>
+            </div>
+          </section>
+
+          <section class="raster-panel">
+            <div class="section-head-row">
+              <h2 class="section-heading">Spike Raster (Last 5.0 s)</h2>
+              <span id="raster-meta" class="meta-text tabular-nums">0 spikes rendered</span>
+            </div>
+            <div class="raster-canvas-wrap">
+              <canvas id="raster-canvas" width="960" height="360"></canvas>
+            </div>
+            <div class="raster-legend">
+              <span class="legend-item"><i class="lg-sensory"></i>Sensory Inputs</span>
+              <span class="legend-item"><i class="lg-feedback"></i>Feedback</span>
+              <span class="legend-item"><i class="lg-output"></i>Descending Outputs</span>
+              <span class="legend-item"><i class="lg-inter"></i>Interneurons L1/L2</span>
+            </div>
+          </section>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="/harness/brainHarness.js"></script>
+  </body>
+</html>

@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Procedural Island Terrain</title>
+    <meta
+      name="description"
+      content="Single-page Three.js procedural island terrain prototype with domain-warped simplex noise, heightfield relief, and atmospheric lighting."
+    />
+    <meta property="og:title" content="Procedural Island Terrain" />
+    <meta
+      property="og:description"
+      content="Single-page Three.js procedural island terrain prototype with domain-warped simplex noise, heightfield relief, and atmospheric lighting."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+  </head>
+  <body>
+    <div id="viewport" aria-label="3D procedural island terrain viewport"></div>
+    <aside id="debug-panel" class="debug-panel" hidden aria-label="Debug diagnostics">
+      <div id="debug-perf" class="debug-line debug-mono">0 FPS | 0 tris | 0 calls</div>
+      <div id="debug-nav" class="debug-line debug-mono">Walkable land: 0% | Reachable: 0%</div>
+      <div id="debug-goal" class="debug-line debug-mono">Goal: initializing...</div>
+      <div id="debug-click" class="debug-line">Click terrain: set goal | Shift+click: set start</div>
+      <div class="debug-legend">
+        <span class="debug-swatch"><i class="sw-walk"></i>Walk &le;30&deg;</span>
+        <span class="debug-swatch"><i class="sw-scram"></i>Scramble 30-40&deg;</span>
+        <span class="debug-swatch"><i class="sw-steep"></i>&gt;40&deg; Steep</span>
+        <span class="debug-swatch"><i class="sw-water"></i>Water</span>
+        <span class="debug-swatch"><i class="sw-obs"></i>Obstacle</span>
+      </div>
+      <div class="debug-controls-row">
+        <button id="heatmap-toggle" type="button" class="debug-mini-btn" aria-pressed="false">
+          Visit Heatmap
+        </button>
+        <label class="debug-slider-label" for="explore-bias-slider">
+          Explore bias: <span id="explore-bias-val">0.68</span>
+          <input id="explore-bias-slider" type="range" min="0" max="1" step="0.05" value="0.68" />
+        </label>
+      </div>
+      <div class="debug-brain-section">
+        <div class="debug-brain-header">
+          <span id="debug-brain-source" class="debug-mono">SYNTHETIC BRAIN (loading...)</span>
+          <span id="debug-brain-perf" class="debug-mono">brain 0.00 ms | reflex 0 (0.0/m)</span>
+        </div>
+        <div class="debug-brain-toggles">
+          <label class="debug-brain-check"><input type="checkbox" class="debug-lesion-cb" value="forward" /> lesion:fwd</label>
+          <label class="debug-brain-check"><input type="checkbox" class="debug-lesion-cb" value="turnL" /> turnL</label>
+          <label class="debug-brain-check"><input type="checkbox" class="debug-lesion-cb" value="turnR" /> turnR</label>
+          <label class="debug-brain-check"><input type="checkbox" class="debug-lesion-cb" value="stop" /> stop</label>
+          <label class="debug-brain-check"><input id="debug-brain-shuffled" type="checkbox" /> shuffled</label>
+          <label class="debug-brain-check"><input id="debug-brain-noise" type="checkbox" checked /> noise</label>
+        </div>
+        <div id="debug-brain-rates" class="debug-line debug-mono">fwd=0.0Hz L=0.0Hz R=0.0Hz stop=0.0Hz | cmd=(0.00, 0.00)</div>
+        <canvas id="debug-brain-raster" class="debug-brain-raster" width="320" height="68" aria-label="Live 5s neural spike raster"></canvas>
+      </div>
+      <div class="debug-physics-section">
+        <div id="debug-physics-perf" class="debug-line debug-mono">Physics: initializing...</div>
+        <div class="debug-brain-toggles">
+          <label class="debug-brain-check"><input type="checkbox" class="debug-phys-cb" value="colliders" checked /> Colliders</label>
+          <label class="debug-brain-check"><input type="checkbox" class="debug-phys-cb" value="contacts" checked /> Contacts</label>
+          <label class="debug-brain-check"><input type="checkbox" class="debug-phys-cb" value="aabbs" /> AABBs</label>
+          <label class="debug-brain-check"><input type="checkbox" class="debug-phys-cb" value="velocities" checked /> Velocities</label>
+          <label class="debug-brain-check"><input type="checkbox" class="debug-phys-cb" value="capsule" checked /> Capsule</label>
+        </div>
+        <div class="debug-controls-row">
+          <button id="phys-drop-box" type="button" class="debug-mini-btn">Drop Box</button>
+          <button id="phys-drop-sphere" type="button" class="debug-mini-btn">Drop Sphere</button>
+          <button id="phys-drop-cyl" type="button" class="debug-mini-btn">Drop Cyl</button>
+          <button id="phys-clear-bodies" type="button" class="debug-mini-btn">Clear Bodies</button>
+        </div>
+      </div>
+    </aside>
+    <aside id="thought-log" class="thought-log-panel" aria-label="Creature cortex thought log"></aside>
+    <div id="controls" class="controls-dock" role="toolbar" aria-label="Terrain and creature controls">
+      <button
+        id="camera-mode-btn"
+        type="button"
+        class="ctrl-btn"
+        title="Cycle camera mode: Free -> Follow -> Overview (Hotkey: F)"
+      >
+        Camera: Free
+      </button>
+      <select
+        id="roaming-mode-select"
+        class="ctrl-select"
+        aria-label="Roaming mode"
+        title="Creature steering mode: Neural (LIF brain), Rule-based (direct mover), Cortex (Gemini skills), or Off"
+      >
+        <option value="neural">Roaming: Neural</option>
+        <option value="rule-based">Roaming: Rule-based</option>
+        <option value="cortex">Roaming: Cortex</option>
+        <option value="off">Roaming: Off</option>
+      </select>
+      <button
+        id="creature-toggle"
+        type="button"
+        class="ctrl-btn"
+        aria-pressed="true"
+      >
+        Creature
+      </button>
+      <button
+        id="creature-pause"
+        type="button"
+        class="ctrl-btn"
+        aria-pressed="false"
+      >
+        Pause
+      </button>
+      <button
+        id="creature-reset"
+        type="button"
+        class="ctrl-btn"
+      >
+        Reset Creature
+      </button>
+      <span class="ctrl-sep" aria-hidden="true"></span>
+      <button
+        id="wireframe-toggle"
+        type="button"
+        class="ctrl-btn"
+        aria-pressed="false"
+      >
+        Wireframe
+      </button>
+      <button
+        id="debug-toggle"
+        type="button"
+        class="ctrl-btn"
+        aria-pressed="false"
+      >
+        Debug
+      </button>
+      <button
+        id="regenerate-btn"
+        type="button"
+        class="ctrl-btn ctrl-btn-primary"
+      >
+        Regenerate (new seed)
+      </button>
+    </div>
+    <script type="module" src="/main.js"></script>
+  </body>
+</html>
