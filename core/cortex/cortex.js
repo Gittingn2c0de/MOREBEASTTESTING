@@ -36,8 +36,14 @@ export function createCortex({
   heartbeatMaxS = HEARTBEAT_MAX_S,
   nowFn = () => Date.now(),
   onLog = null,
+  getHandPerception = null,
 } = {}) {
-  const personality = createSeededPersonality(seed);
+  const seededPersonality = createSeededPersonality(seed);
+  const personality = {
+    obedience: seededPersonality.obedience,
+    curiosity: seededPersonality.curiosity,
+    fearfulness: seededPersonality.fearfulness,
+  };
   const drives = createDriveState();
   const mockProvider = providers.mock || createMockProvider({ seed });
   const geminiProvider = providers.gemini || createGeminiProvider();
@@ -224,6 +230,7 @@ export function createCortex({
       drives,
       personality,
       memory: memoryNotes,
+      overseerHands: typeof getHandPerception === 'function' ? getHandPerception() : null,
     });
     const { _meta, ...cleanReport } = rawReport;
 
@@ -377,23 +384,34 @@ export function createCortex({
   }
 
   /**
-   * Overseer text/voice input:
-   * 1. Triggers sub-400ms instant attention cue (head turn + brief pause + ... cue)
-   * 2. Logs USER entry and adds utterance event
-   * 3. Dispatches cortex call immediately
+   * Overseer text/voice input (direct or pre-routed by Director):
+   * 1. Optionally logs USER entry and always adds overseer event with utterance_id
+   * 2. Triggers sub-400ms instant attention cue (head turn + brief pause)
+   * 3. Dispatches cortex call immediately -> PERCEPT -> MODEL -> ACTION
    */
-  function submitUtterance(text, overseerPos = null) {
-    const clean = String(text || '').trim();
+  function submitPreparedUtterance(prepared, overseerPos = null, { skipUserLog = false } = {}) {
+    const clean = String(prepared?.text || '').trim();
     if (!clean) return null;
-    utteranceSeq++;
+    let id = prepared?.id;
+    if (!id) {
+      utteranceSeq++;
+      id = `utt-${utteranceSeq}`;
+    }
     const utt = {
-      id: `utt-${utteranceSeq}`,
+      id,
       text: clean.slice(0, 280),
-      ts: new Date(nowFn()).toISOString(),
+      rawText: prepared?.rawText ? String(prepared.rawText).slice(0, 280) : clean.slice(0, 280),
+      intent: prepared?.intent || 'overseer',
+      ts: prepared?.ts || new Date(nowFn()).toISOString(),
     };
     pendingUtterance = utt;
-    logEntry('USER', clean, utt);
-    pushEvent('overseer_utterance', `Overseer said: "${clean}"`, { utterance_id: utt.id });
+    if (!skipUserLog) {
+      logEntry('USER', clean, utt);
+    }
+    pushEvent('overseer', `Overseer: "${utt.text}"`, {
+      utterance_id: utt.id,
+      intent: utt.intent,
+    });
 
     // Instant <400ms felt-aliveness acknowledgement (synchronous within current frame)
     if (overseerPos) {
@@ -405,6 +423,17 @@ export function createCortex({
     logEntry('RULE', 'Instant attention cue: head turn + brief pause (<400ms)');
 
     return invokeCortexNow('overseer_utterance', overseerPos);
+  }
+
+  function submitUtterance(text, overseerPos = null) {
+    const clean = String(text || '').trim();
+    if (!clean) return null;
+    utteranceSeq++;
+    return submitPreparedUtterance(
+      { id: `utt-${utteranceSeq}`, text: clean, ts: new Date(nowFn()).toISOString() },
+      overseerPos,
+      { skipUserLog: false }
+    );
   }
 
   function step(dt, overseerPos = null, { allowHeartbeat = true } = {}) {
@@ -477,13 +506,39 @@ export function createCortex({
     },
     handleExecutorEvent,
     submitUtterance,
+    submitPreparedUtterance,
     requestTrigger,
+    pushExternalEvent: (type, summary, extra = {}, logPercept = true) => {
+      const ev = pushEvent(type, summary, extra);
+      if (logPercept) {
+        logEntry('PERCEPT', `${type}: ${summary}`, extra);
+      }
+      return ev;
+    },
     step,
     reset,
     getSayText: () => sayState.text,
     isAttentionCueVisible: () => attentionCueTimer > 0 || executor.isAttentionActive(),
     getDrives: () => ({ ...drives }),
-    getPersonality: () => personality,
+    getPersonality: () => ({ ...personality }),
+    setPersonality: (partial = {}) => {
+      if (Number.isFinite(Number(partial.obedience))) {
+        personality.obedience = Number(Math.max(0, Math.min(1, Number(partial.obedience))).toFixed(2));
+      }
+      if (Number.isFinite(Number(partial.curiosity))) {
+        personality.curiosity = Number(Math.max(0, Math.min(1, Number(partial.curiosity))).toFixed(2));
+      }
+      if (Number.isFinite(Number(partial.fearfulness))) {
+        personality.fearfulness = Number(Math.max(0, Math.min(1, Number(partial.fearfulness))).toFixed(2));
+      }
+      return { ...personality };
+    },
+    resetPersonality: () => {
+      personality.obedience = seededPersonality.obedience;
+      personality.curiosity = seededPersonality.curiosity;
+      personality.fearfulness = seededPersonality.fearfulness;
+      return { ...personality };
+    },
     getCounters: () => ({
       totalCalls,
       acceptedCount,

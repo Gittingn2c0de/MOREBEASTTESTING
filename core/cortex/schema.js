@@ -112,6 +112,7 @@ export function validateCortexResponse(rawInput, { executor = null, overseerPos 
   }
 
   const validatedPlan = [];
+  let projectedCarrying = null;
   for (const item of rawPlan.slice(0, 4)) {
     if (!item || typeof item !== 'object') {
       warnings.push('dropped_malformed_plan_item');
@@ -133,7 +134,10 @@ export function validateCortexResponse(rawInput, { executor = null, overseerPos 
     }
 
     if (executor && typeof executor.prepareSkill === 'function') {
-      const prep = executor.prepareSkill(skillName, args, { overseerPos });
+      const prep = executor.prepareSkill(skillName, args, {
+        overseerPos,
+        projectedCarrying,
+      });
       if (!prep.ok) {
         warnings.push(`rejected_${skillName}:${prep.reason}`);
         rejectedActions.push({
@@ -143,6 +147,15 @@ export function validateCortexResponse(rawInput, { executor = null, overseerPos 
           detail: prep.detail || null,
         });
         continue;
+      }
+      if (skillName === 'pickup') {
+        projectedCarrying = {
+          id: prep.data?.objectId || args.object || 'picked_object',
+          name: prep.data?.name || args.object || 'object',
+          affordances: prep.data?.affordances || ['graspable', 'tool_dig'],
+        };
+      } else if (skillName === 'drop' || skillName === 'place') {
+        projectedCarrying = null;
       }
       validatedPlan.push({
         skill: skillName,

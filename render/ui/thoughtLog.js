@@ -3,11 +3,19 @@
  * Plain DOM matching the existing island slate-glass HUD styling.
  */
 
-const BADGES = ['ALL', 'USER', 'PERCEPT', 'MODEL', 'ACTION', 'RULE', 'NEURAL'];
+import { SUPPORTED_SPEECH_LANGUAGES } from '../voice/speechInput.js';
+
+const BADGES = ['ALL', 'USER', 'WORLD', 'PERCEPT', 'MODEL', 'ACTION', 'RULE', 'NEURAL'];
 
 export function createThoughtLogPanel(rootEl, {
   onSubmitUtterance = null,
   onProviderChange = null,
+  onDirectorToggle = null,
+  onMicDown = null,
+  onMicUp = null,
+  onMicClick = null,
+  onLanguageChange = null,
+  onContinuousChange = null,
   getInspectorState = null,
 } = {}) {
   if (!rootEl) {
@@ -16,6 +24,12 @@ export function createThoughtLogPanel(rootEl, {
       setProviderMode: () => {},
       setGeminiAvailable: () => {},
       setNeuralStatus: () => {},
+      setSpeechState: () => {},
+      setInterimText: () => {},
+      showCloudNotice: () => {},
+      setDirectorEnabled: () => {},
+      setSpeechLanguage: () => {},
+      setContinuousMode: () => {},
       updateInspector: () => {},
       getEntries: () => [],
       dispose: () => {},
@@ -172,14 +186,117 @@ export function createThoughtLogPanel(rootEl, {
   });
   logView.appendChild(listEl);
 
-  // Utterance input form at bottom
+  // Compact V1 Overseer bar (mic state, interim text, PTT/continuous, language, Director toggle)
+  const overseerBar = document.createElement('div');
+  overseerBar.className = 'tl-overseer-bar';
+
+  const statusLine = document.createElement('div');
+  statusLine.className = 'tl-overseer-status';
+  const micStateBadge = document.createElement('span');
+  micStateBadge.id = 'overseer-mic-state';
+  micStateBadge.className = 'tl-mic-state';
+  micStateBadge.dataset.state = 'idle';
+  micStateBadge.textContent = 'idle';
+  const interimSpan = document.createElement('span');
+  interimSpan.id = 'overseer-interim';
+  interimSpan.className = 'tl-interim-text';
+  interimSpan.textContent = 'Hold Mic / V to speak, or type below';
+  statusLine.append(micStateBadge, interimSpan);
+
+  const cloudNoticeEl = document.createElement('div');
+  cloudNoticeEl.id = 'overseer-cloud-notice';
+  cloudNoticeEl.className = 'tl-cloud-notice';
+  cloudNoticeEl.hidden = true;
+  cloudNoticeEl.textContent = 'Browser speech recognition may send audio to a cloud service.';
+
+  const ovControls = document.createElement('div');
+  ovControls.className = 'tl-overseer-controls';
+
+  const micBtn = document.createElement('button');
+  micBtn.type = 'button';
+  micBtn.id = 'overseer-mic-btn';
+  micBtn.className = 'tl-mini-btn tl-mic-btn';
+  micBtn.textContent = 'Mic (V)';
+  micBtn.title = 'Hold to speak (or hold V key). Switch Cont. for hands-free toggle. Browser speech recognition may send audio to a cloud service.';
+
+  const contLabel = document.createElement('label');
+  contLabel.className = 'tl-check-label';
+  contLabel.title = 'Continuous listening mode (default: hold Mic or V key for push-to-talk)';
+  const contCb = document.createElement('input');
+  contCb.type = 'checkbox';
+  contCb.id = 'overseer-continuous-cb';
+  const contTxt = document.createElement('span');
+  contTxt.textContent = 'Cont.';
+  contLabel.append(contCb, contTxt);
+
+  const langSelect = document.createElement('select');
+  langSelect.id = 'overseer-lang-select';
+  langSelect.className = 'tl-select tl-lang-select';
+  langSelect.setAttribute('aria-label', 'Speech language');
+  langSelect.title = 'Speech recognition language (default: English US)';
+  for (const lang of SUPPORTED_SPEECH_LANGUAGES) {
+    const opt = document.createElement('option');
+    opt.value = lang.code;
+    opt.textContent = lang.label;
+    langSelect.appendChild(opt);
+  }
+
+  const directorBtn = document.createElement('button');
+  directorBtn.type = 'button';
+  directorBtn.id = 'overseer-director-toggle';
+  directorBtn.className = 'tl-mini-btn tl-director-btn';
+  directorBtn.setAttribute('aria-pressed', 'true');
+  directorBtn.textContent = 'Director: ON';
+  directorBtn.title = 'Director ON: routes utterances to world events + creature message. OFF: sends typed text straight to creature with no world changes.';
+
+  ovControls.append(micBtn, contLabel, langSelect, directorBtn);
+  overseerBar.append(statusLine, cloudNoticeEl, ovControls);
+  logView.appendChild(overseerBar);
+
+  let isContinuous = false;
+  let directorEnabled = true;
+
+  micBtn.addEventListener('pointerdown', (e) => {
+    if (isContinuous) return;
+    e.preventDefault();
+    if (typeof onMicDown === 'function') onMicDown();
+  });
+  const endHold = () => {
+    if (isContinuous) return;
+    if (typeof onMicUp === 'function') onMicUp();
+  };
+  micBtn.addEventListener('pointerup', endHold);
+  micBtn.addEventListener('pointercancel', endHold);
+  micBtn.addEventListener('pointerleave', endHold);
+  micBtn.addEventListener('click', () => {
+    if (!isContinuous) return;
+    if (typeof onMicClick === 'function') onMicClick();
+  });
+
+  contCb.addEventListener('change', () => {
+    isContinuous = contCb.checked;
+    if (typeof onContinuousChange === 'function') onContinuousChange(isContinuous);
+  });
+
+  langSelect.addEventListener('change', () => {
+    if (typeof onLanguageChange === 'function') onLanguageChange(langSelect.value);
+  });
+
+  directorBtn.addEventListener('click', () => {
+    directorEnabled = !directorEnabled;
+    setDirectorEnabled(directorEnabled);
+    if (typeof onDirectorToggle === 'function') onDirectorToggle(directorEnabled);
+  });
+
+  // Utterance input form at bottom (always present)
   const inputForm = document.createElement('form');
   inputForm.className = 'tl-input-row';
   const textInput = document.createElement('input');
   textInput.type = 'text';
   textInput.id = 'overseer-input';
   textInput.className = 'tl-input';
-  textInput.placeholder = 'Talk to the creature (e.g. wave, climb summit, walk into the sea)...';
+  textInput.placeholder = 'Speak or type (e.g. piano drops near you, go to the highest hill)...';
+  textInput.title = 'Typed overseer fallback (Enter to submit). Works offline or without mic.';
   textInput.maxLength = 240;
 
   const sendBtn = document.createElement('button');
@@ -195,7 +312,7 @@ export function createThoughtLogPanel(rootEl, {
     if (!val) return;
     textInput.value = '';
     if (typeof onSubmitUtterance === 'function') {
-      onSubmitUtterance(val);
+      onSubmitUtterance(val, { source: 'typed' });
     }
   });
   logView.appendChild(inputForm);
@@ -360,15 +477,86 @@ export function createThoughtLogPanel(rootEl, {
     neuralStatus.dataset.state = shuffled ? 'shuffled' : mode === 'neural' ? 'active' : 'standby';
   }
 
+  let noticeTimer = 0;
+  function setSpeechState(nextState, info = {}) {
+    const st = ['idle', 'listening', 'processing', 'error'].includes(nextState) ? nextState : 'idle';
+    micStateBadge.dataset.state = st;
+    micStateBadge.textContent = st;
+    micBtn.classList.toggle('tl-mic-active', st === 'listening');
+    if (st === 'error' && info?.detail) {
+      interimSpan.textContent = info.detail;
+      interimSpan.classList.add('tl-interim-err');
+    } else if (st === 'listening') {
+      interimSpan.classList.remove('tl-interim-err');
+      if (!interimSpan.dataset.hasLive) {
+        interimSpan.textContent = 'Listening...';
+      }
+    } else if (st === 'processing') {
+      interimSpan.classList.remove('tl-interim-err');
+      interimSpan.textContent = 'Transcribing audio...';
+    } else {
+      interimSpan.classList.remove('tl-interim-err');
+      delete interimSpan.dataset.hasLive;
+      interimSpan.textContent = 'Hold Mic / V to speak, or type below';
+    }
+  }
+
+  function setInterimText(txt) {
+    const clean = String(txt || '').trim();
+    if (clean) {
+      interimSpan.dataset.hasLive = '1';
+      interimSpan.classList.remove('tl-interim-err');
+      interimSpan.textContent = clean;
+    } else {
+      delete interimSpan.dataset.hasLive;
+      if (micStateBadge.dataset.state === 'listening') {
+        interimSpan.textContent = 'Listening...';
+      } else if (micStateBadge.dataset.state === 'idle') {
+        interimSpan.textContent = 'Hold Mic / V to speak, or type below';
+      }
+    }
+  }
+
+  function showCloudNotice(msg) {
+    if (msg) cloudNoticeEl.textContent = msg;
+    cloudNoticeEl.hidden = false;
+    window.clearTimeout(noticeTimer);
+    noticeTimer = window.setTimeout(() => {
+      cloudNoticeEl.hidden = true;
+    }, 6500);
+  }
+
+  function setDirectorEnabled(flag) {
+    directorEnabled = Boolean(flag);
+    directorBtn.setAttribute('aria-pressed', String(directorEnabled));
+    directorBtn.textContent = directorEnabled ? 'Director: ON' : 'Director: OFF';
+  }
+
+  function setSpeechLanguage(lang) {
+    if (lang) langSelect.value = lang;
+  }
+
+  function setContinuousMode(flag) {
+    isContinuous = Boolean(flag);
+    contCb.checked = isContinuous;
+  }
+
   return {
     addEntry,
     setProviderMode,
     setGeminiAvailable,
     setNeuralStatus,
+    setSpeechState,
+    setInterimText,
+    showCloudNotice,
+    setDirectorEnabled,
+    setSpeechLanguage,
+    setContinuousMode,
     setActiveTab,
     updateInspector,
     getEntries: () => entries.slice(),
     dispose: () => {
+      window.clearTimeout(noticeTimer);
       rootEl.innerHTML = '';
     },
   };

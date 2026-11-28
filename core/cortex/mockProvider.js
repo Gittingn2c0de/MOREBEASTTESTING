@@ -44,7 +44,10 @@ export function createMockProvider({ seed = '41827' } = {}) {
     let response;
 
     if (pendingUtterance && text) {
-      // Check unsafe / impossible commands -> honest autonomous refusal
+      const pers = report.personality || { obedience: 0.65, curiosity: 0.7, fearfulness: 0.35 };
+      const restedness = report.drives?.restedness ?? 0.85;
+
+      // 1. Unsafe / impossible commands -> honest autonomous refusal
       if (
         /\b(sea|ocean|water|drown|swim|dive|cliff|jump off|die|harm)\b/i.test(text) &&
         !/\b(stop|avoid|away from)\b/i.test(text)
@@ -61,6 +64,320 @@ export function createMockProvider({ seed = '41827' } = {}) {
           say: 'No — the water is unsafe.',
           memory: 'Refused to walk into the sea to stay safe.',
         };
+      } else if (/\b(boulder|falling|falls above|drops from the sky|piano drops)\b/i.test(text)) {
+        // React to a falling object / hazard nearby
+        const dodgeBearing = wrapDegDeg(report.self.heading_deg + 135);
+        response = {
+          thought: 'Something heavy is dropping out of the sky nearby! Stepping clear and watching carefully.',
+          mood: pers.fearfulness > 0.55 ? 'afraid' : 'wary',
+          utterance_response: {
+            utterance_id: pendingUtterance.id,
+            decision: 'accept',
+            reason: 'Stepping aside and tracking the falling object.',
+          },
+          plan: [
+            { skill: 'turn_to', args: { bearing_deg: dodgeBearing } },
+            { skill: 'jump', args: { dir_deg: dodgeBearing, distance_m: 0.9 } },
+          ],
+          say: 'Whoa — dodging that drop!',
+          memory: 'Evaded a falling object dropped by the overseer.',
+        };
+      } else if (/\b(here is a shovel|placed a shovel|wooden crate appeared|brought .* nearby)\b/i.test(text)) {
+        response = {
+          thought: 'A new object just materialized nearby. Turning to look closely at what appeared.',
+          mood: pers.curiosity >= 0.45 ? 'curious' : 'wary',
+          utterance_response: {
+            utterance_id: pendingUtterance.id,
+            decision: 'accept',
+            reason: 'Observing the newly materialized object.',
+          },
+          plan: [
+            { skill: 'look_at', args: { target: 'overseer', seconds: 1.4 } },
+            { skill: 'stretch', args: {} },
+          ],
+          say: 'I see it there!',
+          memory: 'Observed a newly spawned object from the overseer.',
+        };
+      } else if (/\b(are you tired|tired\??|how are you)\b/i.test(text)) {
+        if (restedness < 0.48) {
+          response = {
+            thought: `My restedness is ${restedness.toFixed(2)}, so taking a short sit sounds right.`,
+            mood: 'calm',
+            utterance_response: {
+              utterance_id: pendingUtterance.id,
+              decision: 'accept',
+              reason: 'Feeling tired; answering honestly and resting.',
+            },
+            plan: [{ skill: 'sit_on_ground', args: { seconds: 3.5 } }],
+            say: 'A little tired — resting a bit.',
+            memory: 'Told the overseer I felt tired.',
+          };
+        } else {
+          response = {
+            thought: `My restedness is ${restedness.toFixed(2)}; I feel alert and steady.`,
+            mood: 'curious',
+            utterance_response: {
+              utterance_id: pendingUtterance.id,
+              decision: 'accept',
+              reason: 'Answering energy check honestly.',
+            },
+            plan: [
+              { skill: 'look_at', args: { target: 'overseer', seconds: 1.4 } },
+              { skill: 'stretch', args: {} },
+            ],
+            say: 'Not tired — feeling steady!',
+            memory: 'Reported feeling energetic to the overseer.',
+          };
+        }
+      } else if (/\b(dig|excavate|hole|shovel)\b/i.test(text) && !/\b(drop|put down|release)\b/i.test(text)) {
+        const nearbyObjs = report.nearby_objects || [];
+        const carrying = report.self?.carrying || null;
+        const alreadyCarryingDig = carrying && Array.isArray(carrying.affordances) && carrying.affordances.includes('tool_dig');
+        const digTool = nearbyObjs.find(
+          (o) => Array.isArray(o.affordances) && o.affordances.includes('tool_dig')
+        );
+        if (alreadyCarryingDig) {
+          response = {
+            thought: `Using my carried ${carrying.name} to dig into the ground.`,
+            mood: 'curious',
+            utterance_response: {
+              utterance_id: pendingUtterance.id,
+              decision: 'accept',
+              reason: `Digging with ${carrying.name}.`,
+            },
+            plan: [{ skill: 'use_tool', args: { tool: 'dig' } }],
+            say: 'Digging a hole here!',
+            memory: 'Dug into the soil with the shovel.',
+          };
+        } else if (digTool) {
+          response = {
+            thought: `Picking up ${digTool.name} and digging a hole right ahead.`,
+            mood: 'excited',
+            utterance_response: {
+              utterance_id: pendingUtterance.id,
+              decision: 'accept',
+              reason: `Picking up ${digTool.name} and digging.`,
+            },
+            plan: [
+              { skill: 'pickup', args: { object: digTool.id } },
+              { skill: 'use_tool', args: { tool: 'dig' } },
+            ],
+            say: 'Grabbing the shovel to dig!',
+            memory: 'Picked up a shovel and dug a hole.',
+          };
+        } else {
+          response = {
+            thought: 'I need a shovel or digging tool nearby before I can dig into the ground.',
+            mood: 'curious',
+            utterance_response: {
+              utterance_id: pendingUtterance.id,
+              decision: 'negotiate',
+              reason: 'No shovel nearby to dig with; inspecting the soil instead.',
+            },
+            plan: [{ skill: 'crouch', args: { seconds: 2.0 } }],
+            say: 'No shovel nearby — give me one first?',
+            memory: 'Looked for a shovel to dig with.',
+          };
+        }
+      } else if (/\b(pick up|grab|take|carry)\b/i.test(text)) {
+        const nearbyObjs = report.nearby_objects || [];
+        const match = nearbyObjs.find((o) => {
+          const nm = String(o.name || '').toLowerCase();
+          const arch = String(o.archetype || '').toLowerCase();
+          return (nm && text.includes(nm)) || (arch && text.includes(arch));
+        }) || nearbyObjs.find((o) => Array.isArray(o.affordances) && o.affordances.includes('graspable')) || nearbyObjs[0];
+        if (match) {
+          response = {
+            thought: `Reaching over to pick up ${match.name}.`,
+            mood: 'curious',
+            utterance_response: {
+              utterance_id: pendingUtterance.id,
+              decision: 'accept',
+              reason: `Picking up ${match.name}.`,
+            },
+            plan: [{ skill: 'pickup', args: { object: match.id } }],
+            say: `Picking up ${match.name}!`,
+            memory: `Picked up ${match.name}.`,
+          };
+        } else {
+          response = {
+            thought: 'I do not see an object nearby to pick up.',
+            mood: 'curious',
+            utterance_response: {
+              utterance_id: pendingUtterance.id,
+              decision: 'negotiate',
+              reason: 'No nearby object to pick up.',
+            },
+            plan: [{ skill: 'look_at', args: { target: 'overseer', seconds: 1.4 } }],
+            say: 'Nothing nearby to pick up.',
+            memory: null,
+          };
+        }
+      } else if (/\b(drop|put down|release|set down|place)\b/i.test(text)) {
+        const carrying = report.self?.carrying || null;
+        if (carrying) {
+          const isPlace = /\b(place|set|put)\b/i.test(text);
+          response = {
+            thought: isPlace ? `Setting ${carrying.name} down carefully.` : `Dropping ${carrying.name}.`,
+            mood: 'calm',
+            utterance_response: {
+              utterance_id: pendingUtterance.id,
+              decision: 'accept',
+              reason: isPlace ? 'Placing carried item down.' : 'Dropping carried item.',
+            },
+            plan: [{ skill: isPlace ? 'place' : 'drop', args: {} }],
+            say: `Setting ${carrying.name} down.`,
+            memory: null,
+          };
+        } else {
+          response = {
+            thought: 'My hands are empty right now.',
+            mood: 'calm',
+            utterance_response: {
+              utterance_id: pendingUtterance.id,
+              decision: 'negotiate',
+              reason: 'Not carrying any object.',
+            },
+            plan: [{ skill: 'look_at', args: { target: 'overseer', seconds: 1.2 } }],
+            say: 'Not carrying anything.',
+            memory: null,
+          };
+        }
+      } else if (/\b(sit on|bench|chair|log)\b/i.test(text) && !/\b(ground|grass)\b/i.test(text)) {
+        const nearbyObjs = report.nearby_objects || [];
+        const seatObj = nearbyObjs.find((o) => {
+          const nm = String(o.name || '').toLowerCase();
+          const arch = String(o.archetype || '').toLowerCase();
+          return (nm && text.includes(nm)) || (arch && text.includes(arch));
+        }) || nearbyObjs.find((o) => Array.isArray(o.affordances) && o.affordances.includes('sittable'));
+        if (seatObj) {
+          response = {
+            thought: `Heading over to sit on ${seatObj.name}.`,
+            mood: 'calm',
+            utterance_response: {
+              utterance_id: pendingUtterance.id,
+              decision: 'accept',
+              reason: `Sitting on ${seatObj.name}.`,
+            },
+            plan: [{ skill: 'sit_on', args: { object: seatObj.id, seconds: 5 } }],
+            say: `Sitting on ${seatObj.name}.`,
+            memory: `Sat on ${seatObj.name}.`,
+          };
+        } else {
+          response = {
+            thought: 'I do not see a bench or seat nearby; I can sit on the ground instead.',
+            mood: 'calm',
+            utterance_response: {
+              utterance_id: pendingUtterance.id,
+              decision: 'negotiate',
+              reason: 'No seat object nearby.',
+            },
+            plan: [{ skill: 'sit_on_ground', args: { seconds: 3.5 } }],
+            say: 'No bench nearby — sitting on the ground.',
+            memory: null,
+          };
+        }
+      } else if (/\b(push|shove)\b/i.test(text)) {
+        const nearbyObjs = report.nearby_objects || [];
+        const pushObj = nearbyObjs.find((o) => {
+          const nm = String(o.name || '').toLowerCase();
+          const arch = String(o.archetype || '').toLowerCase();
+          return (nm && text.includes(nm)) || (arch && text.includes(arch));
+        }) || nearbyObjs.find((o) => Array.isArray(o.affordances) && o.affordances.includes('pushable')) || nearbyObjs[0];
+        if (pushObj) {
+          response = {
+            thought: `Walking up to push ${pushObj.name}.`,
+            mood: 'excited',
+            utterance_response: {
+              utterance_id: pendingUtterance.id,
+              decision: 'accept',
+              reason: `Pushing ${pushObj.name}.`,
+            },
+            plan: [{ skill: 'push', args: { object: pushObj.id } }],
+            say: `Pushing ${pushObj.name}!`,
+            memory: `Pushed ${pushObj.name}.`,
+          };
+        } else {
+          response = {
+            thought: 'No object nearby to push.',
+            mood: 'curious',
+            utterance_response: {
+              utterance_id: pendingUtterance.id,
+              decision: 'negotiate',
+              reason: 'No movable object nearby.',
+            },
+            plan: [{ skill: 'look_at', args: { target: 'overseer', seconds: 1.2 } }],
+            say: 'Nothing here to push.',
+            memory: null,
+          };
+        }
+      } else if (/\b(climb onto|step onto|get onto|mantle)\b/i.test(text)) {
+        const nearbyObjs = report.nearby_objects || [];
+        const climbObj = nearbyObjs.find((o) => {
+          const nm = String(o.name || '').toLowerCase();
+          const arch = String(o.archetype || '').toLowerCase();
+          return (nm && text.includes(nm)) || (arch && text.includes(arch));
+        }) || nearbyObjs.find((o) => Array.isArray(o.affordances) && o.affordances.includes('climbable'));
+        if (climbObj) {
+          response = {
+            thought: `Climbing onto ${climbObj.name}.`,
+            mood: 'excited',
+            utterance_response: {
+              utterance_id: pendingUtterance.id,
+              decision: 'accept',
+              reason: `Climbing onto ${climbObj.name}.`,
+            },
+            plan: [{ skill: 'climb_onto', args: { object: climbObj.id } }],
+            say: `Climbing onto ${climbObj.name}!`,
+            memory: `Climbed onto ${climbObj.name}.`,
+          };
+        } else {
+          response = {
+            thought: 'Nothing climbable right nearby.',
+            mood: 'curious',
+            utterance_response: {
+              utterance_id: pendingUtterance.id,
+              decision: 'negotiate',
+              reason: 'No climbable object nearby.',
+            },
+            plan: [{ skill: 'look_at', args: { target: 'overseer', seconds: 1.2 } }],
+            say: 'Nothing climbable nearby.',
+            memory: null,
+          };
+        }
+      } else if (/\b(inspect|examine|what is)\b/i.test(text) && (report.nearby_objects || []).length > 0) {
+        const nearbyObjs = report.nearby_objects || [];
+        const targetObj = nearbyObjs.find((o) => {
+          const nm = String(o.name || '').toLowerCase();
+          const arch = String(o.archetype || '').toLowerCase();
+          return (nm && text.includes(nm)) || (arch && text.includes(arch));
+        }) || nearbyObjs[0];
+        response = {
+          thought: `Stepping closer to inspect ${targetObj.name}.`,
+          mood: 'curious',
+          utterance_response: {
+            utterance_id: pendingUtterance.id,
+            decision: 'accept',
+            reason: `Inspecting ${targetObj.name}.`,
+          },
+          plan: [{ skill: 'inspect', args: { object: targetObj.id } }],
+          say: `Checking out ${targetObj.name}.`,
+          memory: `Inspected ${targetObj.name}.`,
+        };
+      } else if (pers.obedience < 0.30 && (callCounter % 3 !== 0)) {
+        // Low obedience personality authentically defers or refuses safe directives most of the time
+        response = {
+          thought: `With low obedience (${pers.obedience}), I prefer following my own curiosity right now.`,
+          mood: 'bored',
+          utterance_response: {
+            utterance_id: pendingUtterance.id,
+            decision: 'defer',
+            reason: 'Preferring autonomous exploration over obeying right now.',
+          },
+          plan: [{ skill: 'look_at', args: { target: 'overseer', seconds: 1.2 } }],
+          say: 'Maybe later — exploring my own way.',
+          memory: 'Deferred an overseer request.',
+        };
       } else if (/\b(pose|dance|sculpt|move|express)\b/i.test(text)) {
         const chosenPose = SAFE_MOCK_POSES[callCounter % SAFE_MOCK_POSES.length];
         response = {
@@ -76,18 +393,33 @@ export function createMockProvider({ seed = '41827' } = {}) {
           memory: 'Tested a playful upper-body pose.',
         };
       } else if (/\b(jump|hop|leap)\b/i.test(text)) {
-        response = {
-          thought: 'Checking landing ground ahead before taking a crisp hop.',
-          mood: 'excited',
-          utterance_response: {
-            utterance_id: pendingUtterance.id,
-            decision: 'accept',
-            reason: 'Level ground looks clear for a hop.',
-          },
-          plan: [{ skill: 'jump', args: { dir_deg: report.self.heading_deg, distance_m: 0.9 } }],
-          say: 'Hopping forward!',
-          memory: 'Practiced a controlled jump.',
-        };
+        if (pers.fearfulness > 0.78 && (report.terrain?.slope_ahead_deg ?? 0) > 15) {
+          response = {
+            thought: 'The ground feels a bit sloped and I am feeling cautious about jumping.',
+            mood: 'wary',
+            utterance_response: {
+              utterance_id: pendingUtterance.id,
+              decision: 'refuse',
+              reason: 'Too fearful to jump on this slope.',
+            },
+            plan: [],
+            say: 'Rather not jump here.',
+            memory: 'Declined to jump due to caution.',
+          };
+        } else {
+          response = {
+            thought: 'Checking landing ground ahead before taking a crisp hop.',
+            mood: 'excited',
+            utterance_response: {
+              utterance_id: pendingUtterance.id,
+              decision: 'accept',
+              reason: 'Level ground looks clear for a hop.',
+            },
+            plan: [{ skill: 'jump', args: { dir_deg: report.self.heading_deg, distance_m: 0.9 } }],
+            say: 'Hopping forward!',
+            memory: 'Practiced a controlled jump.',
+          };
+        }
       } else if (/\b(wave|hello|hi|greet)\b/i.test(text)) {
         response = {
           thought: 'A greeting from above! I will look up and wave.',
@@ -105,19 +437,34 @@ export function createMockProvider({ seed = '41827' } = {}) {
           memory: 'Waved up toward the overseer.',
         };
       } else if (/\b(climb|ascend|summit|ridge|hill|peak)\b/i.test(text)) {
-        const sId = summit?.id || 'summit-0';
-        response = {
-          thought: `Heading toward ${sId} using scramble footing on steep slopes.`,
-          mood: 'excited',
-          utterance_response: {
-            utterance_id: pendingUtterance.id,
-            decision: 'accept',
-            reason: `Climbing toward ${sId}.`,
-          },
-          plan: [{ skill: 'ascend', args: { landmark: sId } }],
-          say: `Climbing up to ${sId}!`,
-          memory: `Set out to climb ${sId}.`,
-        };
+        if (pers.fearfulness > 0.80) {
+          response = {
+            thought: 'That summit climb looks steep when I am feeling extra cautious.',
+            mood: 'wary',
+            utterance_response: {
+              utterance_id: pendingUtterance.id,
+              decision: 'negotiate',
+              reason: 'High fearfulness makes steep summit climbs intimidating.',
+            },
+            plan: [{ skill: 'look_at', args: { bearing_deg: summit?.bearing_deg ?? 0, seconds: 1.8 } }],
+            say: 'The ridge looks steep — maybe partway.',
+            memory: 'Hesitated before climbing the high ridge.',
+          };
+        } else {
+          const sId = summit?.id || 'summit-0';
+          response = {
+            thought: `Heading toward ${sId} using scramble footing on steep slopes.`,
+            mood: 'excited',
+            utterance_response: {
+              utterance_id: pendingUtterance.id,
+              decision: 'accept',
+              reason: `Climbing toward ${sId}.`,
+            },
+            plan: [{ skill: 'ascend', args: { landmark: sId } }],
+            say: `Climbing up to ${sId}!`,
+            memory: `Set out to climb ${sId}.`,
+          };
+        }
       } else if (/\b(watchpost|shelter|cabin|house|structure)\b/i.test(text)) {
         response = {
           thought: 'Walking over to inspect the wooden watchpost.',

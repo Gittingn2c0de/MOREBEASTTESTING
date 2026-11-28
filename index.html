@@ -69,9 +69,84 @@
           <button id="phys-drop-sphere" type="button" class="debug-mini-btn">Drop Sphere</button>
           <button id="phys-drop-cyl" type="button" class="debug-mini-btn">Drop Cyl</button>
           <button id="phys-clear-bodies" type="button" class="debug-mini-btn">Clear Bodies</button>
+          <label class="debug-brain-check"><input id="obj-shake-cb" type="checkbox" checked /> Shake</label>
+          <label class="debug-brain-check"><input id="obj-audio-cb" type="checkbox" /> Thud audio</label>
+        </div>
+        <form id="obj-spawn-form" class="debug-obj-row">
+          <input id="obj-spawn-input" type="text" class="debug-obj-input" placeholder="Spawn object (e.g. piano drops near you, lantern on a pole)" maxlength="180" />
+          <button id="obj-spawn-btn" type="submit" class="debug-mini-btn">Spawn</button>
+        </form>
+        <pre id="debug-last-spec" class="debug-last-spec">Last Spec: none</pre>
+      </div>
+      <div class="debug-personality-section">
+        <div class="debug-brain-header">
+          <span class="debug-mono">Personality (debug only)</span>
+          <button id="pers-reset-btn" type="button" class="debug-mini-btn">Reset seed</button>
+        </div>
+        <div class="debug-controls-row">
+          <label class="debug-slider-label" for="pers-obedience">
+            Obed: <span id="pers-obedience-val">0.65</span>
+            <input id="pers-obedience" type="range" min="0" max="1" step="0.05" value="0.65" />
+          </label>
+          <label class="debug-slider-label" for="pers-curiosity">
+            Cur: <span id="pers-curiosity-val">0.70</span>
+            <input id="pers-curiosity" type="range" min="0" max="1" step="0.05" value="0.70" />
+          </label>
+          <label class="debug-slider-label" for="pers-fearfulness">
+            Fear: <span id="pers-fearfulness-val">0.35</span>
+            <input id="pers-fearfulness" type="range" min="0" max="1" step="0.05" value="0.35" />
+          </label>
         </div>
       </div>
+      <div class="debug-hands-section">
+        <div class="debug-brain-header">
+          <span class="debug-mono">Overseer Hands (H1)</span>
+          <span id="debug-hands-gesture" class="debug-mono">off</span>
+        </div>
+        <div class="debug-controls-row">
+          <label class="debug-slider-label" for="hands-source-select">
+            Source
+            <select id="hands-source-select" class="tl-select">
+              <option value="off">Off</option>
+              <option value="mouse">Mouse</option>
+              <option value="webcam">Webcam (local)</option>
+              <option value="replay">Replay Clip</option>
+            </select>
+          </label>
+          <label class="debug-slider-label" for="hands-depth-select">
+            Depth
+            <select id="hands-depth-select" class="tl-select">
+              <option value="surface">Surface</option>
+              <option value="size">Size (rough)</option>
+              <option value="plane">Plane</option>
+            </select>
+          </label>
+          <button id="hands-calib-btn" type="button" class="debug-mini-btn">Calibrate (3s)</button>
+        </div>
+        <div class="debug-controls-row">
+          <label class="debug-slider-label" for="hands-scale-slider">
+            Scale: <span id="hands-scale-val">6</span>
+            <input id="hands-scale-slider" type="range" min="1" max="12" step="0.5" value="6" />
+          </label>
+          <label class="debug-brain-check"><input id="hands-snap-cb" type="checkbox" checked /> Snap</label>
+          <label class="debug-brain-check"><input id="hands-mirror-cb" type="checkbox" checked /> Mirror</label>
+          <label class="debug-brain-check"><input id="hands-preview-cb" type="checkbox" checked /> Preview</label>
+        </div>
+        <div id="debug-hands-perf" class="debug-line debug-mono">Hands off · speedCap=15m/s · throwCap=40m/s</div>
+        <div id="debug-hands-note" class="debug-line">Webcam runs locally in browser; single camera estimates depth roughly.</div>
+      </div>
     </aside>
+    <div id="hand-cam-card" class="hand-cam-card" hidden aria-label="Local webcam hand preview">
+      <div class="hand-cam-header">
+        <span id="hand-cam-status" class="hand-cam-status">Camera on (local only)</span>
+        <div class="hand-cam-actions">
+          <button id="hand-cam-hide-btn" type="button" class="debug-mini-btn">Hide</button>
+          <button id="hand-cam-off-btn" type="button" class="debug-mini-btn">Off</button>
+        </div>
+      </div>
+      <canvas id="hand-cam-preview" width="192" height="144" class="hand-cam-canvas"></canvas>
+      <div id="hand-cam-note" class="hand-cam-note">No frames uploaded or stored. Single cam: depth is estimated.</div>
+    </div>
     <aside id="thought-log" class="thought-log-panel" aria-label="Creature cortex thought log"></aside>
     <div id="controls" class="controls-dock" role="toolbar" aria-label="Terrain and creature controls">
       <button
@@ -117,6 +192,17 @@
         Reset Creature
       </button>
       <span class="ctrl-sep" aria-hidden="true"></span>
+      <select
+        id="hands-mode-select"
+        class="ctrl-select"
+        aria-label="Overseer hands source"
+        title="Overseer virtual hands: Off, Mouse fallback, local Webcam (MediaPipe), or Replay test clip"
+      >
+        <option value="off">Hands: Off</option>
+        <option value="mouse">Hands: Mouse</option>
+        <option value="webcam">Hands: Webcam</option>
+        <option value="replay">Hands: Replay</option>
+      </select>
       <button
         id="wireframe-toggle"
         type="button"

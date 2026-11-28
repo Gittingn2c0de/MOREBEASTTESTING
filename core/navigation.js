@@ -113,73 +113,65 @@ export function createNavigation(terrain, obstacles = [], options = {}) {
   // Check center, 4 corners, and 4 edge midpoints of each cell so no point inside
   // a walkable cell exceeds the slope limit or drops below water clearance.
   const halfCell = cellSize * 0.5;
+  function classifyTerrainCellType(cx, cz, idx) {
+    const hC = terrain.sampleHeight(cx, cz);
+    const sC = terrain.slopeDegreesAt(cx, cz);
+    cellHeights[idx] = hC;
+    cellSlopes[idx] = sC;
+
+    const minSubH = Math.min(
+      hC,
+      terrain.sampleHeight(cx - halfCell, cz - halfCell),
+      terrain.sampleHeight(cx + halfCell, cz - halfCell),
+      terrain.sampleHeight(cx - halfCell, cz + halfCell),
+      terrain.sampleHeight(cx + halfCell, cz + halfCell),
+      terrain.sampleHeight(cx - halfCell, cz),
+      terrain.sampleHeight(cx + halfCell, cz),
+      terrain.sampleHeight(cx, cz - halfCell),
+      terrain.sampleHeight(cx, cz + halfCell)
+    );
+
+    if (minSubH < waterThreshold) return CELL_WATER;
+
+    let maxSubS = Math.max(
+      sC,
+      terrain.slopeDegreesAt(cx - halfCell, cz - halfCell),
+      terrain.slopeDegreesAt(cx + halfCell, cz - halfCell),
+      terrain.slopeDegreesAt(cx - halfCell, cz + halfCell),
+      terrain.slopeDegreesAt(cx + halfCell, cz + halfCell),
+      terrain.slopeDegreesAt(cx - halfCell, cz),
+      terrain.slopeDegreesAt(cx + halfCell, cz),
+      terrain.slopeDegreesAt(cx, cz - halfCell),
+      terrain.slopeDegreesAt(cx, cz + halfCell)
+    );
+
+    if (maxSubS > maxSlopeDeg - 2.5) {
+      const q = halfCell * 0.5;
+      maxSubS = Math.max(
+        maxSubS,
+        terrain.slopeDegreesAt(cx - q, cz - q),
+        terrain.slopeDegreesAt(cx + q, cz - q),
+        terrain.slopeDegreesAt(cx - q, cz + q),
+        terrain.slopeDegreesAt(cx + q, cz + q)
+      );
+    }
+
+    if (maxSubS > maxScrambleSlopeDeg - 0.6) return CELL_TOO_STEEP;
+    if (maxSubS > maxSlopeDeg - 0.6) return CELL_SCRAMBLE;
+    return CELL_WALKABLE;
+  }
+
   for (let iz = 0; iz < rows; iz++) {
     const cz = -halfWorld + (iz + 0.5) * cellSize;
     for (let ix = 0; ix < cols; ix++) {
       const cx = -halfWorld + (ix + 0.5) * cellSize;
       const idx = iz * cols + ix;
-
-      const hC = terrain.sampleHeight(cx, cz);
-      const sC = terrain.slopeDegreesAt(cx, cz);
-      cellHeights[idx] = hC;
-      cellSlopes[idx] = sC;
-
-      const minSubH = Math.min(
-        hC,
-        terrain.sampleHeight(cx - halfCell, cz - halfCell),
-        terrain.sampleHeight(cx + halfCell, cz - halfCell),
-        terrain.sampleHeight(cx - halfCell, cz + halfCell),
-        terrain.sampleHeight(cx + halfCell, cz + halfCell),
-        terrain.sampleHeight(cx - halfCell, cz),
-        terrain.sampleHeight(cx + halfCell, cz),
-        terrain.sampleHeight(cx, cz - halfCell),
-        terrain.sampleHeight(cx, cz + halfCell)
-      );
-
-      if (minSubH < waterThreshold) {
-        grid[idx] = CELL_WATER;
-        waterCells++;
-        continue;
-      }
-
-      let maxSubS = Math.max(
-        sC,
-        terrain.slopeDegreesAt(cx - halfCell, cz - halfCell),
-        terrain.slopeDegreesAt(cx + halfCell, cz - halfCell),
-        terrain.slopeDegreesAt(cx - halfCell, cz + halfCell),
-        terrain.slopeDegreesAt(cx + halfCell, cz + halfCell),
-        terrain.slopeDegreesAt(cx - halfCell, cz),
-        terrain.slopeDegreesAt(cx + halfCell, cz),
-        terrain.slopeDegreesAt(cx, cz - halfCell),
-        terrain.slopeDegreesAt(cx, cz + halfCell)
-      );
-
-      if (maxSubS > maxSlopeDeg - 2.5) {
-        const q = halfCell * 0.5;
-        maxSubS = Math.max(
-          maxSubS,
-          terrain.slopeDegreesAt(cx - q, cz - q),
-          terrain.slopeDegreesAt(cx + q, cz - q),
-          terrain.slopeDegreesAt(cx - q, cz + q),
-          terrain.slopeDegreesAt(cx + q, cz + q)
-        );
-      }
-
-      // Use a conservative cell margin so sub-cell terrain curvature inside a 0.5 m walkable cell
-      // cannot exceed maxSlopeDeg anywhere along a path segment crossing the cell.
-      if (maxSubS > maxScrambleSlopeDeg - 0.6) {
-        grid[idx] = CELL_TOO_STEEP;
-        steepCells++;
-        continue;
-      }
-      if (maxSubS > maxSlopeDeg - 0.6) {
-        grid[idx] = CELL_SCRAMBLE;
-        scrambleCells++;
-        continue;
-      }
-
-      grid[idx] = CELL_WALKABLE;
-      walkableCells++;
+      const cell = classifyTerrainCellType(cx, cz, idx);
+      grid[idx] = cell;
+      if (cell === CELL_WATER) waterCells++;
+      else if (cell === CELL_TOO_STEEP) steepCells++;
+      else if (cell === CELL_SCRAMBLE) scrambleCells++;
+      else walkableCells++;
     }
   }
 
@@ -230,8 +222,95 @@ export function createNavigation(terrain, obstacles = [], options = {}) {
     scramble: scrambleCells,
     steep: steepCells,
     obstacle: obstacleCells,
+    water: waterCells,
   };
   let dynamicObstacles = [];
+
+  function adjustStaticCount(type, delta) {
+    if (type === CELL_WALKABLE) staticCounts.walkable += delta;
+    else if (type === CELL_SCRAMBLE) staticCounts.scramble += delta;
+    else if (type === CELL_TOO_STEEP) staticCounts.steep += delta;
+    else if (type === CELL_OBSTACLE) staticCounts.obstacle += delta;
+    else if (type === CELL_WATER) staticCounts.water += delta;
+  }
+
+  function updateTerrainRegion(bounds = null) {
+    const savedDyn = dynamicObstacles.slice();
+    clearDynamicObstacles();
+
+    const minIx = bounds ? Math.max(0, Math.floor((bounds.minX + halfWorld) / cellSize) - 1) : 0;
+    const maxIx = bounds ? Math.min(cols - 1, Math.ceil((bounds.maxX + halfWorld) / cellSize) + 1) : cols - 1;
+    const minIz = bounds ? Math.max(0, Math.floor((bounds.minZ + halfWorld) / cellSize) - 1) : 0;
+    const maxIz = bounds ? Math.min(rows - 1, Math.ceil((bounds.maxZ + halfWorld) / cellSize) + 1) : rows - 1;
+
+    for (let iz = minIz; iz <= maxIz; iz++) {
+      const cz = -halfWorld + (iz + 0.5) * cellSize;
+      for (let ix = minIx; ix <= maxIx; ix++) {
+        const cx = -halfWorld + (ix + 0.5) * cellSize;
+        const idx = iz * cols + ix;
+        const prevStatic = staticGrid[idx];
+        const nextType = classifyTerrainCellType(cx, cz, idx);
+        if (prevStatic !== nextType) {
+          adjustStaticCount(prevStatic, -1);
+          adjustStaticCount(nextType, +1);
+          staticGrid[idx] = nextType;
+          grid[idx] = nextType;
+        }
+      }
+    }
+
+    // Re-stamp static obstacles whose circles overlap the updated region
+    const wMinX = -halfWorld + minIx * cellSize;
+    const wMaxX = -halfWorld + (maxIx + 1) * cellSize;
+    const wMinZ = -halfWorld + minIz * cellSize;
+    const wMaxZ = -halfWorld + (maxIz + 1) * cellSize;
+
+    for (let oi = 0; oi < obstacles.length; oi++) {
+      const obs = obstacles[oi];
+      const gridClearRadius = (obs.radius ?? 0) + agentRadius + cellHalfDiag * 0.6;
+      if (
+        obs.x + gridClearRadius < wMinX ||
+        obs.x - gridClearRadius > wMaxX ||
+        obs.z + gridClearRadius < wMinZ ||
+        obs.z - gridClearRadius > wMaxZ
+      ) {
+        continue;
+      }
+      const oMinIx = Math.max(minIx, Math.floor((obs.x - gridClearRadius + halfWorld) / cellSize));
+      const oMaxIx = Math.min(maxIx, Math.floor((obs.x + gridClearRadius + halfWorld) / cellSize));
+      const oMinIz = Math.max(minIz, Math.floor((obs.z - gridClearRadius + halfWorld) / cellSize));
+      const oMaxIz = Math.min(maxIz, Math.floor((obs.z + gridClearRadius + halfWorld) / cellSize));
+      const rSq = gridClearRadius * gridClearRadius;
+      for (let iz = oMinIz; iz <= oMaxIz; iz++) {
+        const cz = -halfWorld + (iz + 0.5) * cellSize;
+        const dz = cz - obs.z;
+        for (let ix = oMinIx; ix <= oMaxIx; ix++) {
+          const cx = -halfWorld + (ix + 0.5) * cellSize;
+          const dx = cx - obs.x;
+          if (dx * dx + dz * dz <= rSq) {
+            const idx = iz * cols + ix;
+            const prevStatic = staticGrid[idx];
+            if (prevStatic === CELL_WALKABLE || prevStatic === CELL_SCRAMBLE || prevStatic === CELL_TOO_STEEP) {
+              adjustStaticCount(prevStatic, -1);
+              adjustStaticCount(CELL_OBSTACLE, +1);
+              staticGrid[idx] = CELL_OBSTACLE;
+              grid[idx] = CELL_OBSTACLE;
+            }
+          }
+        }
+      }
+    }
+
+    waterCells = staticCounts.water;
+    walkableCells = staticCounts.walkable;
+    scrambleCells = staticCounts.scramble;
+    steepCells = staticCounts.steep;
+    obstacleCells = staticCounts.obstacle;
+
+    if (savedDyn.length > 0) {
+      setDynamicObstacles(savedDyn);
+    }
+  }
 
   function pointInsideDynamicObstacle(x, z, obs, extraMargin = 0) {
     if (obs.halfX > 0 && obs.halfZ > 0) {
@@ -379,6 +458,12 @@ export function createNavigation(terrain, obstacles = [], options = {}) {
     const cell = worldToGrid(x, z);
     if (!cell) return CELL_WATER;
     return grid[cell.idx];
+  }
+
+  function getHeightAt(x, z) {
+    const cell = worldToGrid(x, z);
+    if (!cell) return terrain.sampleHeight(x, z);
+    return cellHeights[cell.idx];
   }
 
   function hasLineOfWalk(a, b, opts = {}) {
@@ -870,12 +955,14 @@ export function createNavigation(terrain, obstacles = [], options = {}) {
     isTraversable,
     isPointStrictlyWalkable,
     getCellType,
+    getHeightAt,
     hasLineOfWalk,
     findPath,
     findNearestWalkable,
     reachableRegion,
     randomReachablePoint,
     findSummits,
+    updateTerrainRegion,
     setDynamicObstacles,
     clearDynamicObstacles,
     getDynamicObstacles: () => dynamicObstacles.map((o) => ({ ...o })),

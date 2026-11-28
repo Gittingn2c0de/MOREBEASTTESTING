@@ -28,6 +28,7 @@ const GROUPS_DYNAMIC = makeInteractionGroups(GROUP_DYNAMIC, GROUP_TERRAIN | GROU
 const GROUPS_CREATURE = makeInteractionGroups(GROUP_CREATURE, GROUP_STATIC | GROUP_DYNAMIC | GROUP_HAND);
 const GROUPS_KCC_QUERY = makeInteractionGroups(GROUP_CREATURE, GROUP_STATIC | GROUP_DYNAMIC);
 const GROUPS_CARRIED = makeInteractionGroups(GROUP_CARRIED, GROUP_TERRAIN | GROUP_STATIC | GROUP_DYNAMIC);
+const GROUPS_HAND = makeInteractionGroups(GROUP_HAND, GROUP_TERRAIN | GROUP_STATIC | GROUP_DYNAMIC | GROUP_CREATURE);
 
 let _rapierInitPromise = null;
 export async function ensureRapierInit() {
@@ -261,10 +262,15 @@ export function createPhysicsWorld(options = {}) {
 
   const staticRecords = new Map(); // id -> record
   const dynamicRecords = new Map(); // id -> record
+  const handSlots = new Map(); // slotKey -> { parts: Array<{ body, collider }> }
   const colliderHandleToRecord = new Map(); // colliderHandle -> { kind, id, partIdx }
   const dynamicOrder = []; // FIFO ids
 
   const contactRing = []; // circular array of contact event records
+  const pendingImpactEvents = [];
+  const pendingCreatureContacts = [];
+  const preStepDynVel = new Map();
+  let lastTerrainRebuildMs = 0;
   let lastSleepingKey = '';
   let cachedSleepingObstacles = [];
   let mismatchReport = {};
@@ -289,7 +295,8 @@ export function createPhysicsWorld(options = {}) {
   }
 
   function rebuildTerrainCollider(nextHeightAccess = heightAccess) {
-    if (!world || !nextHeightAccess) return;
+    if (!world || !nextHeightAccess) return 0;
+    const t0 = performance.now();
     heightAccess = nextHeightAccess;
 
     if (terrainCollider) {
@@ -318,6 +325,28 @@ export function createPhysicsWorld(options = {}) {
 
     terrainCollider = world.createCollider(hfDesc, terrainBody);
     registerColliderHandle(terrainCollider, { kind: 'terrain', id: 'terrain' });
+    lastTerrainRebuildMs = performance.now() - t0;
+    return lastTerrainRebuildMs;
+  }
+
+  function wakeBodiesInBounds(bounds) {
+    if (!world || !bounds) return 0;
+    let woken = 0;
+    for (const rec of dynamicRecords.values()) {
+      if (!rec?.body?.isDynamic() || rec.isCarried) continue;
+      const p = rec.body.translation();
+      const pad = (rec.navRadius ?? 0.5) + 0.4;
+      if (
+        p.x >= bounds.minX - pad &&
+        p.x <= bounds.maxX + pad &&
+        p.z >= bounds.minZ - pad &&
+        p.z <= bounds.maxZ + pad
+      ) {
+        rec.body.wakeUp();
+        woken++;
+      }
+    }
+    return woken;
   }
 
   function refreshQueryPipeline() {
@@ -774,7 +803,7 @@ export function createPhysicsWorld(options = {}) {
       if (oy + est.hy > maxHy) maxHy = oy + est.hy;
       if (oz + est.hz > maxHz) maxHz = oz + est.hz;
     }
-    totalVol = Math.max(1e-4, totalVol);
+    totalVol = Math.max(1e-4, Math.min(totalVol, 8 * maxHx * maxHy * maxHz));
 
     let density;
     let massKg;
@@ -853,6 +882,7 @@ export function createPhysicsWorld(options = {}) {
       isBoxLike: parts.length === 1 && (parts[0].shape || 'box') === 'box',
       protected: Boolean(spec.protected),
       isCarried: false,
+      hadLateralInit: Boolean(spec.linvel && (Math.abs(spec.linvel.x ?? spec.linvel[0] ?? 0) > 1.5 || Math.abs(spec.linvel.z ?? spec.linvel[2] ?? 0) > 1.5)),
       userData: spec.userData || null,
       createdAtStep: stepCount,
     };
@@ -921,14 +951,20 @@ export function createPhysicsWorld(options = {}) {
       const submergedFrac = clamp((waterLevel - bottomY) / (2 * hy), 0, 1);
       if (submergedFrac <= 1e-4) continue;
 
-      // Fluid displacement buoyancy upward + linear/angular viscous drag in water
+      // Fluid displacement buoyancy upward + added-mass scaling + viscous drag in water
       const mass = b.mass();
       const dispMass = WATER_DENSITY * rec.volume * submergedFrac;
-      const buoyForceY = dispMass * GRAVITY_MPS2;
+      const rawBuoyY = dispMass * GRAVITY_MPS2;
+      const excessBuoyY = rawBuoyY - mass * GRAVITY_MPS2;
+      // Added fluid mass (m + 0.5 * dispMass) prevents light hollow bodies from catapulting out of water
+      const buoyForceY = excessBuoyY > 0
+        ? mass * GRAVITY_MPS2 + excessBuoyY * (mass / (mass + 0.5 * dispMass))
+        : rawBuoyY;
 
       const v = b.linvel();
-      const dragCoeffXZ = 3.2 * submergedFrac * mass;
-      const dragCoeffY = 5.5 * submergedFrac * mass;
+      const dragRefMass = Math.max(dispMass, Math.min(mass * 0.4, dispMass * 2.0));
+      const dragCoeffXZ = 3.2 * submergedFrac * dragRefMass;
+      const dragCoeffY = 4.6 * submergedFrac * dragRefMass;
       b.addForce(
         {
           x: -v.x * dragCoeffXZ,
@@ -1045,6 +1081,15 @@ export function createPhysicsWorld(options = {}) {
     while (accumulator >= FIXED_DT - 1e-7 && substeps < MAX_SUBSTEPS_PER_FRAME) {
       accumulator = Math.max(0, accumulator - FIXED_DT);
       applyBuoyancyAndDrag(FIXED_DT);
+
+      preStepDynVel.clear();
+      for (const rec of dynamicRecords.values()) {
+        if (!rec.body.isDynamic() || rec.isCarried || rec.body.isSleeping()) continue;
+        const lv = rec.body.linvel();
+        const speedSq = lv.x * lv.x + lv.y * lv.y + lv.z * lv.z;
+        preStepDynVel.set(rec.id, { vx: lv.x, vy: lv.y, vz: lv.z, speedSq });
+      }
+
       world.step(eventQueue);
       settleRestingBodies(FIXED_DT);
       stepCount++;
@@ -1064,6 +1109,101 @@ export function createPhysicsWorld(options = {}) {
           totalContacts++;
           if (started) {
             onContactHooks.push(ev);
+            const dynRec = m1.kind === 'dynamic' && m2.kind === 'terrain'
+              ? dynamicRecords.get(m1.id)
+              : (m2.kind === 'dynamic' && m1.kind === 'terrain' ? dynamicRecords.get(m2.id) : null);
+            if (dynRec && dynRec.body.isDynamic()) {
+              const b = dynRec.body;
+              const v = b.linvel();
+              const w = b.angvel();
+              const pre = preStepDynVel.get(dynRec.id);
+              const preSpeedSq = pre ? pre.speedSq : (v.x * v.x + v.y * v.y + v.z * v.z);
+              const speedMps = Math.sqrt(preSpeedSq);
+              const energyJ = 0.5 * dynRec.mass * preSpeedSq;
+              if (speedMps >= 1.2 && !dynRec.isCarried) {
+                const p = b.translation();
+                if (pendingImpactEvents.length >= 64) pendingImpactEvents.shift();
+                pendingImpactEvents.push({
+                  id: dynRec.id,
+                  archetype: dynRec.userData?.archetype ?? null,
+                  x: p.x,
+                  y: p.y - (dynRec.halfExtents?.y ?? 0.25),
+                  z: p.z,
+                  massKg: dynRec.mass,
+                  speedMps,
+                  energyJ,
+                  step: stepCount,
+                });
+              }
+
+              const rest = dynRec.colliders?.[0]?.restitution() ?? 0.1;
+              const angSpd = Math.hypot(w.x, w.y, w.z);
+              const latSpd = Math.hypot(v.x, v.z);
+              // Absorb spurious heightfield triangle-edge torque/lateral rebound spikes on low-restitution earth impacts
+              if (rest < 0.3 && !dynRec.hadLateralInit && (angSpd > 16.0 || v.y > 3.5 || latSpd > 5.0)) {
+                b.setLinvel({ x: v.x * 0.22, y: Math.min(v.y, 1.5), z: v.z * 0.22 }, false);
+                b.setAngvel({ x: w.x * 0.25, y: w.y * 0.25, z: w.z * 0.25 }, false);
+              }
+            }
+
+            // Detect dynamic object or H1 physics hand collisions against creature capsule
+            const otherMeta = m1.kind === 'creature' ? m2 : (m2.kind === 'creature' ? m1 : null);
+            if (otherMeta && (otherMeta.kind === 'dynamic' || otherMeta.kind === 'hand')) {
+              const cPos = creatureBody ? creatureBody.translation() : { x: 0, y: 0, z: 0 };
+              if (otherMeta.kind === 'dynamic') {
+                const hitRec = dynamicRecords.get(otherMeta.id);
+                if (hitRec && !hitRec.isCarried) {
+                  const pre = preStepDynVel.get(hitRec.id);
+                  const lv = hitRec.body.linvel();
+                  const vx = pre ? pre.vx : lv.x;
+                  const vy = pre ? pre.vy : lv.y;
+                  const vz = pre ? pre.vz : lv.z;
+                  const speedSq = vx * vx + vy * vy + vz * vz;
+                  const bPos = hitRec.body.translation();
+                  let dirX = cPos.x - bPos.x;
+                  let dirZ = cPos.z - bPos.z;
+                  const dl = Math.hypot(dirX, dirZ) || 1;
+                  dirX /= dl;
+                  dirZ /= dl;
+                  if (pendingCreatureContacts.length >= 64) pendingCreatureContacts.shift();
+                  pendingCreatureContacts.push({
+                    sourceKind: 'dynamic',
+                    id: hitRec.id,
+                    archetype: hitRec.userData?.archetype ?? null,
+                    massKg: hitRec.mass,
+                    speedMps: Math.sqrt(speedSq),
+                    energyJ: 0.5 * hitRec.mass * speedSq,
+                    dirX,
+                    dirZ,
+                    x: bPos.x,
+                    y: bPos.y,
+                    z: bPos.z,
+                    step: stepCount,
+                  });
+                }
+              } else {
+                const slot = handSlots.get(otherMeta.id);
+                const hp = slot?.parts?.[0]?.body?.translation() ?? cPos;
+                let dirX = cPos.x - hp.x;
+                let dirZ = cPos.z - hp.z;
+                const dl = Math.hypot(dirX, dirZ) || 1;
+                if (pendingCreatureContacts.length >= 64) pendingCreatureContacts.shift();
+                pendingCreatureContacts.push({
+                  sourceKind: 'hand',
+                  id: otherMeta.id,
+                  archetype: 'hand',
+                  massKg: 4,
+                  speedMps: 2.0,
+                  energyJ: 35,
+                  dirX: dirX / dl,
+                  dirZ: dirZ / dl,
+                  x: hp.x,
+                  y: hp.y,
+                  z: hp.z,
+                  step: stepCount,
+                });
+              }
+            }
           }
         });
         eventQueue.drainContactForceEvents((cfEv) => {
@@ -1370,6 +1510,7 @@ export function createPhysicsWorld(options = {}) {
       if (opts.ignoreTerrain && meta.kind === 'terrain') return false;
       if (opts.ignoreStatic && meta.kind === 'static') return false;
       if (opts.ignoreDynamic && meta.kind === 'dynamic') return false;
+      if (opts.ignoreHand && meta.kind === 'hand') return false;
       if (opts.ignoreId && meta.id === opts.ignoreId) return false;
       return true;
     };
@@ -1695,15 +1836,122 @@ export function createPhysicsWorld(options = {}) {
     };
   }
 
+  function removeHandSlot(slotKey) {
+    const slot = handSlots.get(slotKey);
+    if (!slot || !world) return false;
+    for (const p of slot.parts) {
+      if (p.collider) colliderHandleToRecord.delete(p.collider.handle);
+      if (p.body) world.removeRigidBody(p.body);
+    }
+    handSlots.delete(slotKey);
+    return true;
+  }
+
+  function ensureHandSlot(slotKey, partSpecs = []) {
+    if (!world) return false;
+    const cappedCount = Math.min(20, partSpecs.length);
+    const existing = handSlots.get(slotKey);
+    if (existing && existing.parts.length === cappedCount) {
+      return true;
+    }
+    if (existing) {
+      removeHandSlot(slotKey);
+    }
+
+    const parts = [];
+    for (let i = 0; i < cappedCount; i++) {
+      const ps = partSpecs[i];
+      const pos = ps.position || { x: 0, y: 2, z: 0 };
+      const rot = ps.rotation || { x: 0, y: 0, z: 0, w: 1 };
+      const rbDesc = RAPIER.RigidBodyDesc.kinematicPositionBased()
+        .setTranslation(pos.x, pos.y, pos.z)
+        .setRotation(rot);
+      const body = world.createRigidBody(rbDesc);
+      let colDesc;
+      if (ps.shape === 'box') {
+        const he = ps.halfExtents || [0.1, 0.04, 0.1];
+        colDesc = RAPIER.ColliderDesc.cuboid(Math.max(0.015, he[0]), Math.max(0.015, he[1]), Math.max(0.015, he[2]));
+      } else {
+        colDesc = RAPIER.ColliderDesc.capsule(Math.max(0.01, ps.halfHeight ?? 0.05), Math.max(0.012, ps.radius ?? 0.03));
+      }
+      colDesc.setCollisionGroups(GROUPS_HAND);
+      colDesc.setSensor(true);
+      colDesc.setActiveEvents(RAPIER.ActiveEvents.COLLISION_EVENTS);
+      const collider = world.createCollider(colDesc, body);
+      registerColliderHandle(collider, { kind: 'hand', id: `hand-${slotKey}`, partIdx: i, slotKey });
+      parts.push({ body, collider });
+    }
+    handSlots.set(slotKey, { parts });
+    return true;
+  }
+
+  function moveHandSlotParts(slotKey, partSpecs = []) {
+    const slot = handSlots.get(slotKey);
+    if (!slot || !world) return false;
+    const n = Math.min(slot.parts.length, partSpecs.length);
+    for (let i = 0; i < n; i++) {
+      const p = slot.parts[i];
+      const ps = partSpecs[i];
+      if (ps.position) {
+        p.body.setNextKinematicTranslation({
+          x: ps.position.x,
+          y: ps.position.y,
+          z: ps.position.z,
+        });
+      }
+      if (ps.rotation) {
+        p.body.setNextKinematicRotation(ps.rotation);
+      }
+    }
+    return true;
+  }
+
+  function getHandColliderTransforms(slotKey) {
+    const slot = handSlots.get(slotKey);
+    if (!slot) return [];
+    return slot.parts.map((p) => {
+      const t = p.body.translation();
+      return { x: t.x, y: t.y, z: t.z };
+    });
+  }
+
+  function getHandIntersections(slotKey) {
+    const slot = handSlots.get(slotKey);
+    if (!slot || !world) return { dynamicIds: [], creatureTouched: false };
+    const dynamicIds = [];
+    const seenDyn = new Set();
+    let creatureTouched = false;
+    for (const p of slot.parts) {
+      if (!p.collider) continue;
+      world.intersectionPairsWith(p.collider, (otherCol) => {
+        const meta = colliderHandleToRecord.get(otherCol.handle);
+        if (!meta) return;
+        if (meta.kind === 'dynamic' && !seenDyn.has(meta.id)) {
+          seenDyn.add(meta.id);
+          dynamicIds.push(meta.id);
+        } else if (meta.kind === 'creature') {
+          creatureTouched = true;
+        }
+      });
+    }
+    return { dynamicIds, creatureTouched };
+  }
+
   function reset(spawn = { x: 0, z: 0 }) {
     if (!world) return;
     for (const rec of dynamicRecords.values()) {
       unregisterColliderHandlesForRecord(rec);
       world.removeRigidBody(rec.body);
     }
+    for (const slotKey of Array.from(handSlots.keys())) {
+      removeHandSlot(slotKey);
+    }
     dynamicRecords.clear();
     dynamicOrder.length = 0;
     contactRing.length = 0;
+    pendingImpactEvents.length = 0;
+    pendingCreatureContacts.length = 0;
+    preStepDynVel.clear();
     lastSleepingKey = '';
     cachedSleepingObstacles = [];
     accumulator = 0;
@@ -1716,9 +1964,13 @@ export function createPhysicsWorld(options = {}) {
   function dispose() {
     staticRecords.clear();
     dynamicRecords.clear();
+    handSlots.clear();
     colliderHandleToRecord.clear();
     dynamicOrder.length = 0;
     contactRing.length = 0;
+    pendingImpactEvents.length = 0;
+    pendingCreatureContacts.length = 0;
+    preStepDynVel.clear();
     terrainCollider = null;
     terrainBody = null;
     creatureCollider = null;
@@ -1747,6 +1999,10 @@ export function createPhysicsWorld(options = {}) {
     reset,
     dispose,
     rebuildTerrainCollider,
+    wakeBodiesInBounds,
+    getLastTerrainRebuildMs: () => lastTerrainRebuildMs,
+    consumeImpactEvents: () => pendingImpactEvents.splice(0, pendingImpactEvents.length),
+    consumeCreatureContacts: () => pendingCreatureContacts.splice(0, pendingCreatureContacts.length),
     buildStaticObjectColliders,
     addStatic,
     addDynamic,
@@ -1769,6 +2025,11 @@ export function createPhysicsWorld(options = {}) {
     getStaticCount: () => staticRecords.size,
     getRngNext: () => rng(),
     getRawWorld: () => world,
+    ensureHandSlot,
+    moveHandSlotParts,
+    removeHandSlot,
+    getHandColliderTransforms,
+    getHandIntersections,
     debugSnapshot,
   };
 }

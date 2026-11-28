@@ -26,8 +26,55 @@ const PALETTE = {
 const _tmpColorA = new THREE.Color();
 const _tmpColorB = new THREE.Color();
 
+function computeTerrainVertexColor(colorNoise, x, y, z, n, outColors, p3) {
+  const slope = Math.sqrt(Math.max(0, 1 - n.y * n.y));
+
+  // Multi-scale noise variation so no zone reads as a flat single color
+  const broadVar = colorNoise.fbm(x * 0.045, z * 0.045, { octaves: 3 });
+  const fineVar = colorNoise.fbm(x * 0.17 + 19.3, z * 0.17 - 11.7, { octaves: 2 });
+  const strataVar = Math.sin(y * 1.15 + broadVar * 3.2) * 0.5 + 0.5;
+
+  // 1. Seabed -> Wet Sand -> Dry Sand / Soil by elevation
+  const wetFactor = smoothstep(-2.4, -0.1, y);
+  _tmpColorA.copy(PALETTE.seabed).lerp(PALETTE.wetSand, wetFactor);
+
+  const dryBeachEdge = 0.68 + broadVar * 0.35;
+  const dryFactor = smoothstep(dryBeachEdge, dryBeachEdge + 1.15, y);
+  _tmpColorB.copy(PALETTE.drySand).lerp(PALETTE.soil, smoothstep(1.2, 4.5, y) * 0.6 + fineVar * 0.2);
+  _tmpColorA.lerp(_tmpColorB, dryFactor);
+
+  // 2. Sparse grass & coastal scrub on gentle-to-moderate inland slopes
+  const grassElevIn = smoothstep(1.9 + broadVar * 0.7, 3.6 + broadVar * 0.7, y);
+  const grassElevOut = 1.0 - smoothstep(12.5, 18.5, y);
+  const grassSlopeAllow = 1.0 - smoothstep(0.22, 0.44, slope);
+  const grassPatchiness = smoothstep(-0.35, 0.35, broadVar * 0.65 + fineVar * 0.35);
+  const grassWeight = grassElevIn * grassElevOut * grassSlopeAllow * (0.45 + 0.55 * grassPatchiness);
+
+  _tmpColorB
+    .copy(PALETTE.grassLush)
+    .lerp(PALETTE.grassSparse, clamp(0.5 + broadVar * 0.6, 0, 1))
+    .lerp(PALETTE.moss, clamp(0.25 + fineVar * 0.45, 0, 1));
+  _tmpColorA.lerp(_tmpColorB, grassWeight);
+
+  // 3. Dark rock on steep slopes and high ridge crags
+  const rockBySlope = smoothstep(0.28 - fineVar * 0.05, 0.52, slope);
+  const rockByHeight = smoothstep(13.0 + broadVar * 2.5, 19.5, y);
+  const rockWeight = clamp(Math.max(rockBySlope, rockByHeight * 0.9), 0, 1);
+
+  _tmpColorB.copy(PALETTE.rockDark).lerp(PALETTE.rockLight, strataVar * 0.65 + fineVar * 0.25);
+  _tmpColorA.lerp(_tmpColorB, rockWeight);
+
+  // Subtle micro-tint modulation
+  const shadeMod = 0.93 + fineVar * 0.14;
+  outColors[p3] = clamp(_tmpColorA.r * shadeMod, 0, 1);
+  outColors[p3 + 1] = clamp(_tmpColorA.g * shadeMod, 0, 1);
+  outColors[p3 + 2] = clamp(_tmpColorA.b * shadeMod, 0, 1);
+}
+
 export function buildTerrainGeometry(terrain) {
-  const { gridSize, segments, worldSize, heights, seed } = terrain;
+  const { gridSize, segments, worldSize, seed } = terrain;
+  const heights = terrain.heightAccess?.heights ?? terrain.heights;
+  const sampleNormal = terrain.heightAccess?.getNormal ?? terrain.sampleNormal;
   const vertexCount = gridSize * gridSize;
 
   const positions = new Float32Array(vertexCount * 3);
@@ -58,54 +105,13 @@ export function buildTerrainGeometry(terrain) {
       uvs[u2] = u;
       uvs[u2 + 1] = v;
 
-      // Analytical normal from heightfield sampler
-      const n = terrain.sampleNormal(x, z);
+      // Analytical normal from active heightfield sampler
+      const n = sampleNormal(x, z);
       normals[p3] = n.x;
       normals[p3 + 1] = n.y;
       normals[p3 + 2] = n.z;
 
-      const slope = Math.sqrt(Math.max(0, 1 - n.y * n.y));
-
-      // Multi-scale noise variation so no zone reads as a flat single color
-      const broadVar = colorNoise.fbm(x * 0.045, z * 0.045, { octaves: 3 });
-      const fineVar = colorNoise.fbm(x * 0.17 + 19.3, z * 0.17 - 11.7, { octaves: 2 });
-      const strataVar = Math.sin(y * 1.15 + broadVar * 3.2) * 0.5 + 0.5;
-
-      // 1. Seabed -> Wet Sand -> Dry Sand / Soil by elevation
-      const wetFactor = smoothstep(-2.4, -0.1, y);
-      _tmpColorA.copy(PALETTE.seabed).lerp(PALETTE.wetSand, wetFactor);
-
-      const dryBeachEdge = 0.68 + broadVar * 0.35;
-      const dryFactor = smoothstep(dryBeachEdge, dryBeachEdge + 1.15, y);
-      _tmpColorB.copy(PALETTE.drySand).lerp(PALETTE.soil, smoothstep(1.2, 4.5, y) * 0.6 + fineVar * 0.2);
-      _tmpColorA.lerp(_tmpColorB, dryFactor);
-
-      // 2. Sparse grass & coastal scrub on gentle-to-moderate inland slopes
-      const grassElevIn = smoothstep(1.9 + broadVar * 0.7, 3.6 + broadVar * 0.7, y);
-      const grassElevOut = 1.0 - smoothstep(12.5, 18.5, y);
-      const grassSlopeAllow = 1.0 - smoothstep(0.22, 0.44, slope);
-      const grassPatchiness = smoothstep(-0.35, 0.35, broadVar * 0.65 + fineVar * 0.35);
-      const grassWeight = grassElevIn * grassElevOut * grassSlopeAllow * (0.45 + 0.55 * grassPatchiness);
-
-      _tmpColorB
-        .copy(PALETTE.grassLush)
-        .lerp(PALETTE.grassSparse, clamp(0.5 + broadVar * 0.6, 0, 1))
-        .lerp(PALETTE.moss, clamp(0.25 + fineVar * 0.45, 0, 1));
-      _tmpColorA.lerp(_tmpColorB, grassWeight);
-
-      // 3. Dark rock on steep slopes and high ridge crags
-      const rockBySlope = smoothstep(0.28 - fineVar * 0.05, 0.52, slope);
-      const rockByHeight = smoothstep(13.0 + broadVar * 2.5, 19.5, y);
-      const rockWeight = clamp(Math.max(rockBySlope, rockByHeight * 0.9), 0, 1);
-
-      _tmpColorB.copy(PALETTE.rockDark).lerp(PALETTE.rockLight, strataVar * 0.65 + fineVar * 0.25);
-      _tmpColorA.lerp(_tmpColorB, rockWeight);
-
-      // Subtle micro-tint modulation
-      const shadeMod = 0.93 + fineVar * 0.14;
-      colors[p3] = clamp(_tmpColorA.r * shadeMod, 0, 1);
-      colors[p3 + 1] = clamp(_tmpColorA.g * shadeMod, 0, 1);
-      colors[p3 + 2] = clamp(_tmpColorA.b * shadeMod, 0, 1);
+      computeTerrainVertexColor(colorNoise, x, y, z, n, colors, p3);
     }
   }
 
@@ -265,6 +271,54 @@ export function createTerrainMesh(terrain) {
     oldGeo.dispose();
   }
 
+  function updateRegion(nextTerrain, bounds = null) {
+    const geo = mesh.geometry;
+    const posAttr = geo.attributes.position;
+    const normAttr = geo.attributes.normal;
+    const colAttr = geo.attributes.color;
+    if (!posAttr || !normAttr || !colAttr) return;
+
+    const { gridSize, segments, worldSize, seed } = nextTerrain;
+    const heights = nextTerrain.heightAccess?.heights ?? nextTerrain.heights;
+    const sampleNormal = nextTerrain.heightAccess?.getNormal ?? nextTerrain.sampleNormal;
+    const halfWorld = worldSize * 0.5;
+    const step = worldSize / segments;
+    const colorNoise = createNoise(`${seed}-color`);
+
+    const minIx = bounds ? Math.max(0, Math.floor((bounds.minX + halfWorld) / step) - 1) : 0;
+    const maxIx = bounds ? Math.min(gridSize - 1, Math.ceil((bounds.maxX + halfWorld) / step) + 1) : gridSize - 1;
+    const minIz = bounds ? Math.max(0, Math.floor((bounds.minZ + halfWorld) / step) - 1) : 0;
+    const maxIz = bounds ? Math.min(gridSize - 1, Math.ceil((bounds.maxZ + halfWorld) / step) + 1) : gridSize - 1;
+
+    const posArr = posAttr.array;
+    const normArr = normAttr.array;
+    const colArr = colAttr.array;
+
+    for (let iz = minIz; iz <= maxIz; iz++) {
+      const z = -halfWorld + iz * step;
+      for (let ix = minIx; ix <= maxIx; ix++) {
+        const x = -halfWorld + ix * step;
+        const idx = iz * gridSize + ix;
+        const y = heights[idx];
+        const p3 = idx * 3;
+        posArr[p3 + 1] = y;
+
+        const n = sampleNormal(x, z);
+        normArr[p3] = n.x;
+        normArr[p3 + 1] = n.y;
+        normArr[p3 + 2] = n.z;
+
+        computeTerrainVertexColor(colorNoise, x, y, z, n, colArr, p3);
+      }
+    }
+
+    posAttr.needsUpdate = true;
+    normAttr.needsUpdate = true;
+    colAttr.needsUpdate = true;
+    geo.computeBoundingBox();
+    geo.computeBoundingSphere();
+  }
+
   function setWireframe(enabled) {
     material.wireframe = Boolean(enabled);
   }
@@ -293,6 +347,7 @@ export function createTerrainMesh(terrain) {
   return {
     mesh,
     update,
+    updateRegion,
     setWireframe,
     setDebugOverlay,
     setHeatmapOverlay,

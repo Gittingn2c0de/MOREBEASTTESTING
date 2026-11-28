@@ -12,10 +12,43 @@ import {
   smoothstep,
   bearingDegBetween,
   getNamedLandmarks,
+  toOptNum,
   resolveTargetSpec,
+  resolveObjectTarget,
   sanitizeSkillArgs,
 } from './skills.js';
 import { validatePoseSkill, evaluatePoseKeyframes } from './poseValidator.js';
+import { solveArmIk, getPalmWorldPoint } from '../armIk.js';
+
+function pathLengthM(path) {
+  if (!Array.isArray(path) || path.length < 2) return 0;
+  let total = 0;
+  for (let i = 0; i < path.length - 1; i++) {
+    total += Math.hypot(path[i + 1].x - path[i].x, path[i + 1].z - path[i].z);
+  }
+  return total;
+}
+
+function yawQuat(rad) {
+  const half = rad * 0.5;
+  return { x: 0, y: Math.sin(half), z: 0, w: Math.cos(half) };
+}
+
+function surfaceTiltDeg(rot) {
+  if (!rot) return 0;
+  // Rotate (0, 1, 0) by unit quaternion (x, y, z, w): upY = 1 - 2*(x*x + z*z)
+  const upY = clamp(1 - 2 * (rot.x * rot.x + rot.z * rot.z), -1, 1);
+  return (Math.acos(upY) * 180) / Math.PI;
+}
+
+function quatForwardXZ(rot) {
+  if (!rot) return { x: 0, z: 1 };
+  // Local +Z rotated by quat: fx = 2*(x*z + w*y), fz = 1 - 2*(x*x + y*y)
+  const fx = 2 * (rot.x * rot.z + rot.w * rot.y);
+  const fz = 1 - 2 * (rot.x * rot.x + rot.y * rot.y);
+  const len = Math.hypot(fx, fz) || 1;
+  return { x: fx / len, z: fz / len };
+}
 
 export function createSkillExecutor({
   controller,
@@ -24,6 +57,11 @@ export function createSkillExecutor({
   summits = [],
   seed = '41827',
   visitTracker = null,
+  physics = null,
+  objectSpawner = null,
+  terrainEdits = null,
+  getDynamicObjects = null,
+  onDigVisual = null,
   onEvent = null,
 }) {
   const rng = createRng(`${seed}:c1_skills`);
@@ -31,9 +69,15 @@ export function createSkillExecutor({
 
   let activeSkill = null;
   let planQueue = [];
-  let postureState = 'standing'; // 'standing' | 'crouched' | 'sitting'
+  let postureState = 'standing'; // 'standing' | 'crouched' | 'sitting' | 'perched'
   let lastOutcomes = []; // max 5
   let lastInterruption = null;
+
+  // I1 carry state (single carried object attached to right palm)
+  let carriedObject = null; // null | { id, name, archetype, affordances, massKg, halfExtents, armPose }
+  let lastPalmWorld = null;
+  let estPalmVel = { x: 0, y: 0, z: 0 };
+  let seatedTargetRef = null; // { id, seatTopY } when sitting on object or perched after climb
 
   // Quick instant acknowledgement glance overlay (sub-400ms felt aliveness)
   let attentionOverlay = null; // { targetHeading, remainingSec, durationSec }
@@ -46,6 +90,148 @@ export function createSkillExecutor({
 
   function getLandmarks() {
     return getNamedLandmarks(terrain, placement, summits);
+  }
+
+  function listDynamicObjects() {
+    if (typeof getDynamicObjects === 'function') {
+      return getDynamicObjects() || [];
+    }
+    const out = [];
+    const seen = new Set();
+    if (physics && objectSpawner) {
+      for (const id of objectSpawner.getActiveIds()) {
+        const tf = physics.getTransform(id);
+        const rec = objectSpawner.getRecord(id);
+        if (!tf) continue;
+        seen.add(id);
+        out.push({
+          id,
+          name: rec?.spec?.name || tf.userData?.name || id,
+          archetype: rec?.spec?.archetype || tf.userData?.archetype || null,
+          affordances: rec?.spec?.affordances || tf.userData?.affordances || [],
+          massKg: tf.mass ?? rec?.spec?.physics?.mass_kg ?? 1,
+          position: { ...tf.position },
+          rotation: { ...tf.rotation },
+          linvel: { ...tf.linvel },
+          halfExtents: { ...tf.halfExtents },
+          isCarried: Boolean(tf.isCarried || carriedObject?.id === id),
+          sleeping: Boolean(tf.sleeping),
+        });
+      }
+    }
+    if (physics && typeof physics.debugSnapshot === 'function') {
+      const snap = physics.debugSnapshot(null);
+      for (const b of snap?.bodies || []) {
+        if (seen.has(b.id)) continue;
+        const tf = physics.getTransform(b.id);
+        if (!tf) continue;
+        seen.add(b.id);
+        out.push({
+          id: b.id,
+          name: tf.userData?.name || b.id,
+          archetype: tf.userData?.archetype || null,
+          affordances: tf.userData?.affordances || [],
+          massKg: tf.mass ?? b.mass ?? 1,
+          position: { ...tf.position },
+          rotation: { ...tf.rotation },
+          linvel: { ...tf.linvel },
+          halfExtents: { ...tf.halfExtents },
+          isCarried: Boolean(tf.isCarried || carriedObject?.id === b.id),
+          sleeping: Boolean(tf.sleeping),
+        });
+      }
+    }
+    return out;
+  }
+
+  function getDynamicObjectById(id) {
+    if (!id) return null;
+    if (physics) {
+      const tf = physics.getTransform(id);
+      if (tf) {
+        const spRec = objectSpawner?.getRecord?.(id);
+        return {
+          id,
+          name: spRec?.spec?.name || tf.userData?.name || id,
+          archetype: spRec?.spec?.archetype || tf.userData?.archetype || null,
+          affordances: spRec?.spec?.affordances || tf.userData?.affordances || [],
+          massKg: tf.mass ?? 1,
+          position: { ...tf.position },
+          rotation: { ...tf.rotation },
+          linvel: { ...tf.linvel },
+          halfExtents: { ...tf.halfExtents },
+          isCarried: Boolean(tf.isCarried || carriedObject?.id === id),
+          sleeping: Boolean(tf.sleeping),
+        };
+      }
+    }
+    return listDynamicObjects().find((o) => o.id === id) || null;
+  }
+
+  function getCreaturePalmWorld() {
+    const state = controller.getTelemetry();
+    const pt = getPalmWorldPoint(controller.solver, 'r', {
+      x: state.position.x,
+      baseY: state.baseY,
+      z: state.position.z,
+      heading: state.heading,
+    });
+    return pt;
+  }
+
+  function syncCarriedBody(dt = 1 / 60) {
+    if (!carriedObject || !physics) return null;
+    const tf = physics.getTransform(carriedObject.id);
+    if (!tf) {
+      carriedObject = null;
+      return null;
+    }
+    const state = controller.getTelemetry();
+    const palm = getCreaturePalmWorld();
+    if (lastPalmWorld && dt > 1e-4) {
+      estPalmVel = {
+        x: clamp((palm.x - lastPalmWorld.x) / dt, -6, 6),
+        y: clamp((palm.y - lastPalmWorld.y) / dt, -6, 6),
+        z: clamp((palm.z - lastPalmWorld.z) / dt, -6, 6),
+      };
+    }
+    lastPalmWorld = { x: palm.x, y: palm.y, z: palm.z };
+    const off = carriedObject.attachOffset || { x: 0, y: 0, z: 0 };
+    const nextPos = {
+      x: palm.x + off.x,
+      y: palm.y + off.y,
+      z: palm.z + off.z,
+    };
+    const nextRot = yawQuat(state.heading);
+    physics.setNextKinematicTransform(carriedObject.id, nextPos, nextRot);
+    return { palm, objectPos: nextPos };
+  }
+
+  function releaseCarriedObject(velOverride = null, reason = 'dropped') {
+    if (!carriedObject) return null;
+    const prev = carriedObject;
+    carriedObject = null;
+    lastPalmWorld = null;
+    if (physics) {
+      const linvel = velOverride || {
+        x: estPalmVel.x * 0.65,
+        y: clamp(estPalmVel.y * 0.5, -2.5, 2.5),
+        z: estPalmVel.z * 0.65,
+      };
+      physics.setKinematic(prev.id, false, {
+        carried: false,
+        disableCreatureCollision: false,
+        linvel,
+        angvel: { x: 0, y: 0, z: 0 },
+      });
+    }
+    emit('object_dropped', {
+      id: prev.id,
+      name: prev.name,
+      archetype: prev.archetype,
+      reason,
+    });
+    return prev;
   }
 
   function recordOutcome(entry) {
@@ -340,13 +526,370 @@ export function createSkillExecutor({
         };
       }
 
+      case 'inspect': {
+        const dyn = resolveObjectTarget(args.object, state, listDynamicObjects());
+        if (!dyn.ok) return { ok: false, reason: dyn.reason };
+        const obj = dyn.object;
+        const approachRadius = Math.max(1.25, Math.max(obj.halfExtents?.x ?? 0.3, obj.halfExtents?.z ?? 0.3) + 0.9);
+        const approachPt = findApproachPointAround(obj.position.x, obj.position.z, approachRadius, state.position, true);
+        if (!approachPt) return { ok: false, reason: 'unreachable' };
+        return {
+          ok: true,
+          skill: skillName,
+          args,
+          clamped,
+          data: {
+            objectId: obj.id,
+            name: obj.name,
+            label: obj.name,
+            approachGoal: approachPt.point,
+            approachPath: approachPt.path,
+            approachDistM: approachRadius,
+          },
+        };
+      }
+
+      case 'pickup': {
+        const dyn = resolveObjectTarget(args.object, state, listDynamicObjects(), { requiredAffordance: 'graspable' });
+        if (!dyn.ok) return { ok: false, reason: dyn.reason };
+        const obj = dyn.object;
+        if (carriedObject && carriedObject.id === obj.id) {
+          return { ok: false, reason: 'already_carrying' };
+        }
+        if (carriedObject) {
+          return { ok: false, reason: 'hands_full' };
+        }
+        const isHeavyLiftable =
+          (obj.massKg ?? 0) > 25 &&
+          ((Array.isArray(obj.affordances) && obj.affordances.includes('graspable')) ||
+            obj.archetype === 'anvil' ||
+            /\banvil\b/i.test(obj.name || ''));
+        if (isHeavyLiftable) {
+          return { ok: false, reason: 'too_heavy', detail: `${obj.name} (${obj.massKg.toFixed(1)} kg > 25 kg)` };
+        }
+        if (!Array.isArray(obj.affordances) || !obj.affordances.includes('graspable')) {
+          return { ok: false, reason: 'not_graspable', detail: `${obj.name} is not graspable` };
+        }
+        if ((obj.massKg ?? 0) > 25) {
+          return { ok: false, reason: 'too_heavy', detail: `${obj.name} (${obj.massKg.toFixed(1)} kg > 25 kg)` };
+        }
+        const rawDist = Math.hypot(obj.position.x - state.position.x, obj.position.z - state.position.z);
+        const reachDist = clamp(Math.max(0.46, Math.max(obj.halfExtents?.x ?? 0.2, obj.halfExtents?.z ?? 0.2) + 0.26), 0.46, 0.72);
+        const approachPt = findApproachPointAround(obj.position.x, obj.position.z, reachDist, state.position, false);
+        if (!approachPt) {
+          return { ok: false, reason: 'unreachable' };
+        }
+        const travelM = pathLengthM(approachPt.path);
+        // Pickup precondition from I1 brief: reachable within 3 m of travel
+        if (travelM > 3.25 && rawDist > 3.85) {
+          return { ok: false, reason: 'too_far', detail: `travel ${travelM.toFixed(1)}m > 3m limit` };
+        }
+        return {
+          ok: true,
+          skill: skillName,
+          args,
+          clamped,
+          data: {
+            objectId: obj.id,
+            name: obj.name,
+            label: obj.name,
+            affordances: Array.isArray(obj.affordances) ? [...obj.affordances] : [],
+            approachGoal: approachPt.point,
+            approachPath: approachPt.path,
+            reachDist,
+            travelM,
+          },
+        };
+      }
+
+      case 'drop': {
+        const effCarry = carriedObject || options.projectedCarrying || null;
+        if (!effCarry) {
+          return { ok: false, reason: 'not_carrying' };
+        }
+        return {
+          ok: true,
+          skill: skillName,
+          args,
+          clamped,
+          data: { objectId: effCarry.id, label: effCarry.name },
+        };
+      }
+
+      case 'place': {
+        const effCarry = carriedObject || options.projectedCarrying || null;
+        if (!effCarry) {
+          return { ok: false, reason: 'not_carrying' };
+        }
+        const tgt = resolveTargetSpec(args, state, buildTargetContext(overseerPos));
+        const px = tgt.ok ? tgt.x : state.position.x + Math.cos(state.heading) * 0.65;
+        const pz = tgt.ok ? tgt.z : state.position.z - Math.sin(state.heading) * 0.65;
+        const groundH = terrain.sampleHeight(px, pz);
+        if (groundH < (terrain.waterLevel ?? 0) + 0.15) {
+          return { ok: false, reason: 'target_in_water' };
+        }
+        const dist = Math.hypot(px - state.position.x, pz - state.position.z);
+        let approachPt = null;
+        if (dist > 0.95) {
+          approachPt = findApproachPointAround(px, pz, 0.62, state.position, true);
+          if (!approachPt) return { ok: false, reason: 'unreachable' };
+        }
+        return {
+          ok: true,
+          skill: skillName,
+          args,
+          clamped,
+          data: {
+            objectId: effCarry.id,
+            name: effCarry.name,
+            label: `${effCarry.name} @ (${px.toFixed(1)}, ${pz.toFixed(1)})`,
+            targetX: px,
+            targetZ: pz,
+            targetGroundH: groundH,
+            approachGoal: approachPt?.point || null,
+            approachPath: approachPt?.path || null,
+          },
+        };
+      }
+
+      case 'push': {
+        const dyn = resolveObjectTarget(args.object, state, listDynamicObjects(), { requiredAffordance: 'pushable' });
+        if (!dyn.ok) return { ok: false, reason: dyn.reason };
+        const obj = dyn.object;
+        let pushAngle = Math.atan2(-(obj.position.z - state.position.z), obj.position.x - state.position.x);
+        if (args.dir !== undefined && args.dir !== null) {
+          const dStr = String(args.dir).toLowerCase();
+          if (dStr === 'north') pushAngle = Math.PI * 0.5;
+          else if (dStr === 'south') pushAngle = -Math.PI * 0.5;
+          else if (dStr === 'east') pushAngle = 0;
+          else if (dStr === 'west') pushAngle = Math.PI;
+          else if (Number.isFinite(Number(args.dir))) {
+            pushAngle = wrapAngle((Number(args.dir) * Math.PI) / 180);
+          }
+        }
+        const dxDir = Math.cos(pushAngle);
+        const dzDir = -Math.sin(pushAngle);
+        const standDist = Math.max(0.6, Math.max(obj.halfExtents?.x ?? 0.3, obj.halfExtents?.z ?? 0.3) + 0.48);
+        const standX = obj.position.x - dxDir * standDist;
+        const standZ = obj.position.z - dzDir * standDist;
+        const approachPt = findApproachPointAt(standX, standZ, state.position, true) ||
+          findApproachPointAround(obj.position.x, obj.position.z, standDist, state.position, true);
+        if (!approachPt) return { ok: false, reason: 'unreachable' };
+        return {
+          ok: true,
+          skill: skillName,
+          args,
+          clamped,
+          data: {
+            objectId: obj.id,
+            name: obj.name,
+            label: obj.name,
+            massKg: obj.massKg,
+            affordances: obj.affordances,
+            pushDir: { x: dxDir, z: dzDir },
+            pushHeading: pushAngle,
+            approachGoal: approachPt.point,
+            approachPath: approachPt.path,
+            startObjPos: { ...obj.position },
+          },
+        };
+      }
+
+      case 'sit_on': {
+        const dyn = resolveObjectTarget(args.object, state, listDynamicObjects(), { requiredAffordance: 'sittable' });
+        if (!dyn.ok) return { ok: false, reason: dyn.reason };
+        const obj = dyn.object;
+        if (!Array.isArray(obj.affordances) || !obj.affordances.includes('sittable')) {
+          return { ok: false, reason: 'not_sittable', detail: `${obj.name} is not sittable` };
+        }
+        const tiltDeg = surfaceTiltDeg(obj.rotation);
+        if (tiltDeg > 20) {
+          return { ok: false, reason: 'seat_tilted', detail: `tilt ${tiltDeg.toFixed(1)} deg > 20 deg` };
+        }
+        const gH = terrain.sampleHeight(obj.position.x, obj.position.z);
+        // For bench, seat top is slightly below full backrest top height
+        const seatTopY = obj.archetype === 'bench'
+          ? obj.position.y + 0.045
+          : obj.archetype === 'chair'
+            ? obj.position.y + 0.03
+            : obj.position.y + (obj.halfExtents?.y ?? 0.22);
+        const seatH = seatTopY - gH;
+        if (seatH > 0.85 || seatH < 0.14) {
+          return { ok: false, reason: 'seat_too_high', detail: `seat height ${seatH.toFixed(2)}m outside [0.14, 0.85]m` };
+        }
+        const fwd = quatForwardXZ(obj.rotation);
+        const seatStandX = obj.position.x + fwd.x * 0.62;
+        const seatStandZ = obj.position.z + fwd.z * 0.62;
+        const approachPt = findApproachPointAt(seatStandX, seatStandZ, state.position, true) ||
+          findApproachPointAround(obj.position.x, obj.position.z, 0.65, state.position, true);
+        if (!approachPt) return { ok: false, reason: 'unreachable' };
+        const sitHeading = Math.atan2(-fwd.z, fwd.x);
+        return {
+          ok: true,
+          skill: skillName,
+          args,
+          clamped,
+          data: {
+            objectId: obj.id,
+            name: obj.name,
+            label: obj.name,
+            seatPos: { x: obj.position.x, y: seatTopY, z: obj.position.z },
+            seatHeightAboveGround: seatH,
+            seatHeading: sitHeading,
+            tiltDeg,
+            approachGoal: approachPt.point,
+            approachPath: approachPt.path,
+          },
+        };
+      }
+
+      case 'climb_onto': {
+        const dyn = resolveObjectTarget(args.object, state, listDynamicObjects(), { requiredAffordance: 'climbable' });
+        if (!dyn.ok) return { ok: false, reason: dyn.reason };
+        const obj = dyn.object;
+        if (!Array.isArray(obj.affordances) || !obj.affordances.includes('climbable')) {
+          return { ok: false, reason: 'not_climbable', detail: `${obj.name} is not climbable` };
+        }
+        const gH = terrain.sampleHeight(obj.position.x, obj.position.z);
+        const topY = obj.position.y + (obj.halfExtents?.y ?? 0.35);
+        const climbH = topY - gH;
+        if (climbH > 0.9) {
+          return { ok: false, reason: 'too_high', detail: `height ${climbH.toFixed(2)}m > 0.9m limit` };
+        }
+        if (climbH < 0.08) {
+          return { ok: false, reason: 'not_climbable' };
+        }
+        const standDist = Math.max(0.58, Math.max(obj.halfExtents?.x ?? 0.3, obj.halfExtents?.z ?? 0.3) + 0.45);
+        const approachPt = findApproachPointAround(obj.position.x, obj.position.z, standDist, state.position, true);
+        if (!approachPt) return { ok: false, reason: 'unreachable' };
+        return {
+          ok: true,
+          skill: skillName,
+          args,
+          clamped,
+          data: {
+            objectId: obj.id,
+            name: obj.name,
+            label: obj.name,
+            topY,
+            climbHeightM: climbH,
+            mode: climbH <= 0.4 ? 'step_up' : 'mantle',
+            targetX: obj.position.x,
+            targetZ: obj.position.z,
+            approachGoal: approachPt.point,
+            approachPath: approachPt.path,
+          },
+        };
+      }
+
+      case 'use_tool': {
+        const tool = args.tool || 'dig';
+        if (tool !== 'dig') {
+          return { ok: false, reason: `unsupported_tool:${tool}` };
+        }
+        const effCarry = carriedObject || options.projectedCarrying || null;
+        if (!effCarry || !Array.isArray(effCarry.affordances) || !effCarry.affordances.includes('tool_dig')) {
+          return { ok: false, reason: 'no_tool', detail: 'Must be carrying a tool_dig object' };
+        }
+        if (!terrainEdits) {
+          return { ok: false, reason: 'terrain_edits_unavailable' };
+        }
+        const hasCoords = toOptNum(args.x) !== null && toOptNum(args.z) !== null;
+        const tgtSpec = hasCoords || args.target ? resolveTargetSpec(args, state, buildTargetContext(overseerPos)) : null;
+        const digX = tgtSpec?.ok ? tgtSpec.x : state.position.x + Math.cos(state.heading) * 1.1;
+        const digZ = tgtSpec?.ok ? tgtSpec.z : state.position.z - Math.sin(state.heading) * 1.1;
+        const digGroundH = terrain.sampleHeight(digX, digZ);
+        if (digGroundH < (terrain.waterLevel ?? 0) - 0.35) {
+          return { ok: false, reason: 'target_in_water' };
+        }
+        const dist = Math.hypot(digX - state.position.x, digZ - state.position.z);
+        let approachPt = null;
+        if (dist > 1.4 && !options.projectedCarrying) {
+          approachPt = findApproachPointAround(digX, digZ, 0.9, state.position, true);
+          if (!approachPt) return { ok: false, reason: 'unreachable' };
+        }
+        return {
+          ok: true,
+          skill: skillName,
+          args,
+          clamped,
+          data: {
+            tool,
+            toolId: effCarry.id,
+            targetX: digX,
+            targetZ: digZ,
+            label: `dig @ (${digX.toFixed(1)}, ${digZ.toFixed(1)})`,
+            approachGoal: approachPt?.point || null,
+            approachPath: approachPt?.path || null,
+          },
+        };
+      }
+
       default:
         return { ok: false, reason: `unhandled_skill:${skillName}` };
     }
   }
 
+  function findApproachPointAt(tx, tz, fromPos, allowScramble = true) {
+    if (!nav) {
+      return {
+        point: { x: tx, z: tz },
+        path: [{ x: fromPos.x, z: fromPos.z }, { x: tx, z: tz }],
+      };
+    }
+    const startPt = nav.isTraversable(fromPos.x, fromPos.z, { allowScramble })
+      ? { x: fromPos.x, z: fromPos.z }
+      : nav.findNearestWalkable(fromPos.x, fromPos.z, 8, { allowScramble });
+    if (!startPt) return null;
+    const pt = nav.isTraversable(tx, tz, { allowScramble })
+      ? { x: tx, z: tz }
+      : nav.findNearestWalkable(tx, tz, 2.0, { allowScramble });
+    if (!pt) return null;
+    const path = nav.findPath(startPt, pt, { allowScramble });
+    if (!path || path.length === 0) return null;
+    return { point: pt, path };
+  }
+
+  function findApproachPointAround(cx, cz, radius, fromPos, allowScramble = true) {
+    const startPt = nav
+      ? (nav.isTraversable(fromPos.x, fromPos.z, { allowScramble })
+        ? { x: fromPos.x, z: fromPos.z }
+        : nav.findNearestWalkable(fromPos.x, fromPos.z, 8, { allowScramble }))
+      : { x: fromPos.x, z: fromPos.z };
+    if (!startPt) return null;
+
+    const baseAng = Math.atan2(fromPos.z - cz, fromPos.x - cx);
+    let best = null;
+    for (let k = 0; k < 12; k++) {
+      const ang = baseAng + (k % 2 === 0 ? 1 : -1) * Math.ceil(k / 2) * (Math.PI / 6);
+      const px = cx + Math.cos(ang) * radius;
+      const pz = cz + Math.sin(ang) * radius;
+      if (Math.abs(px) >= terrain.worldSize * 0.48 || Math.abs(pz) >= terrain.worldSize * 0.48) continue;
+      if (nav) {
+        if (!nav.isTraversable(px, pz, { allowScramble })) continue;
+        const p = nav.findPath(startPt, { x: px, z: pz }, { allowScramble });
+        if (!p || p.length === 0) continue;
+        const len = pathLengthM(p);
+        if (!best || len < best.len) {
+          best = { point: { x: px, z: pz }, path: p, len };
+        }
+      } else {
+        return {
+          point: { x: px, z: pz },
+          path: [startPt, { x: px, z: pz }],
+        };
+      }
+    }
+    if (best) return { point: best.point, path: best.path };
+    return findApproachPointAt(cx, cz, fromPos, allowScramble);
+  }
+
   function finishActiveSkill(status, reason, measured = {}) {
     if (!activeSkill) return null;
+    // CRITICAL I1 safety guarantee: if interrupted while carrying, drop cleanly back to dynamic physics
+    if (status === 'interrupted' && carriedObject) {
+      releaseCarriedObject(null, reason || 'interrupted');
+    }
     clearMotionOverrides();
     const outcome = {
       skill: activeSkill.name,
@@ -363,7 +906,12 @@ export function createSkillExecutor({
   }
 
   function interruptActive(reason = 'plan') {
-    if (!activeSkill) return null;
+    if (!activeSkill) {
+      if (carriedObject && String(reason).startsWith('RULE:')) {
+        releaseCarriedObject(null, reason);
+      }
+      return null;
+    }
     lastInterruption = reason;
     const state = controller.getTelemetry();
     const dist = Math.hypot(
@@ -381,12 +929,13 @@ export function createSkillExecutor({
     }
 
     const state = controller.getTelemetry();
-    // If transitioning from crouch or sitting into locomotion/jump/stand/stretch/pose, clear overlay smoothly via gait transition
+    // If transitioning from crouch/sitting/perched into locomotion/jump/stand/stretch/pose, clear overlay cleanly via gait transition
     if (
       postureState !== 'standing' &&
-      ['walk_to', 'wander', 'ascend', 'jump', 'turn_to', 'stand'].includes(prep.skill)
+      ['walk_to', 'wander', 'ascend', 'jump', 'turn_to', 'stand', 'pickup', 'drop', 'place', 'push', 'inspect', 'use_tool'].includes(prep.skill)
     ) {
       postureState = 'standing';
+      seatedTargetRef = null;
       controller.setPostureOverlay(null);
     }
 
@@ -395,15 +944,20 @@ export function createSkillExecutor({
       args: prep.args,
       data: prep.data,
       elapsed: 0,
+      phase: 'approach',
+      phaseTime: 0,
       startPos: { x: state.position.x, y: state.position.y, z: state.position.z },
       startHeading: state.heading,
-      wpIndex: prep.data?.path && prep.data.path.length > 1 ? 1 : 0,
+      wpIndex: (prep.data?.approachPath || prep.data?.path)?.length > 1 ? 1 : 0,
       blockedTimer: 0,
       stuckTimer: 0,
       replans: 0,
       jumpPhase: 'anticipate', // 'anticipate' | 'flight' | 'absorb'
       jumpPhaseTime: 0,
       launchPos: null,
+      didAct: false,
+      ikArmJoints: null,
+      ikErrM: 0,
     };
 
     emit('skill_start', {
@@ -1090,10 +1644,695 @@ export function createSkillExecutor({
         break;
       }
 
+      case 'inspect': {
+        const objNow = getDynamicObjectById(sk.data.objectId);
+        if (!objNow) {
+          finishActiveSkill('failed', 'object_missing');
+          break;
+        }
+        if (sk.phase === 'approach') {
+          const done = stepApproachPath(dt, sk.data.approachPath, sk.data.approachGoal, 1.0, true, 0.65);
+          if (done === 'blocked') {
+            finishActiveSkill('failed', state.blockedReason || 'blocked');
+            break;
+          }
+          if (done === true || Math.hypot(objNow.position.x - state.position.x, objNow.position.z - state.position.z) <= sk.data.approachDistM + 0.35) {
+            sk.phase = 'gaze';
+            sk.phaseTime = 0;
+          }
+        } else {
+          sk.phaseTime += dt;
+          const targetH = Math.atan2(-(objNow.position.z - state.position.z), objNow.position.x - state.position.x);
+          const rel = wrapAngle(targetH - state.heading);
+          const dur = 2.4;
+          const t = sk.phaseTime;
+          // Gaze toward object + subtle circling step arc (~180 deg)
+          const walkArc = t < 1.5 ? 0.52 : 0;
+          const turnRate = clamp(rel * 3.0 + (t < 1.5 ? 0.65 : 0), -1.6, 1.6);
+          controller.setCommand({ speed: walkArc, turnRate, stop: walkArc === 0 && state.speed > 0.05 });
+          controller.setPostureOverlay({
+            upperJoints: {
+              T1_head_neck_AR: { value: clamp(rel * 0.65, -0.26, 0.26), weight: 1 },
+              T1_head_neck_FE: { value: 0.16, weight: 1 },
+              T12_L1_FE: { value: -0.08, weight: 1 },
+            },
+          });
+          if (t >= dur) {
+            finishActiveSkill('done', null, {
+              objectId: objNow.id,
+              name: objNow.name,
+              affordances: objNow.affordances,
+              massKg: Number((objNow.massKg ?? 0).toFixed(2)),
+              distanceM: Number(Math.hypot(objNow.position.x - state.position.x, objNow.position.z - state.position.z).toFixed(2)),
+            });
+          }
+        }
+        break;
+      }
+
+      case 'pickup': {
+        const objNow = getDynamicObjectById(sk.data.objectId);
+        if (!objNow) {
+          finishActiveSkill('failed', 'object_missing');
+          break;
+        }
+        if (sk.phase === 'approach') {
+          const rawDist = Math.hypot(objNow.position.x - state.position.x, objNow.position.z - state.position.z);
+          if (rawDist <= sk.data.reachDist + 0.08) {
+            sk.phase = 'reach';
+            sk.phaseTime = 0;
+            controller.setCommand({ speed: 0, turnRate: 0, stop: true });
+          } else {
+            const done = stepApproachPath(dt, sk.data.approachPath, sk.data.approachGoal, 1.05, false, 0.45);
+            if (done === 'blocked') {
+              finishActiveSkill('failed', state.blockedReason || 'blocked');
+              break;
+            }
+            if (done === true) {
+              sk.phase = 'reach';
+              sk.phaseTime = 0;
+            }
+          }
+        } else if (sk.phase === 'reach') {
+          sk.phaseTime += dt;
+          const targetH = Math.atan2(-(objNow.position.z - state.position.z), objNow.position.x - state.position.x);
+          const errH = wrapAngle(targetH - state.heading);
+          controller.setCommand({
+            speed: 0,
+            turnRate: Math.abs(errH) > 0.08 ? clamp(errH * 4.0, -1.8, 1.8) : 0,
+            stop: state.speed > 0.05,
+          });
+          const curPose = controller.getPose();
+          const ikRes = solveArmIk({
+            solver: controller.solver,
+            side: 'r',
+            targetWorld: { x: objNow.position.x, y: objNow.position.y + 0.06, z: objNow.position.z },
+            creaturePos: {
+              x: state.position.x,
+              baseY: state.baseY,
+              z: state.position.z,
+              heading: state.heading,
+            },
+            basePose: curPose,
+            seedArmJoints: sk.ikArmJoints,
+            maxIters: 16,
+          });
+          sk.ikArmJoints = ikRes.jointValues;
+          sk.ikErrM = ikRes.errorM;
+          const reachDur = 0.55;
+          const w = smoothstep(0, reachDur, sk.phaseTime);
+          const upperJoints = {
+            T12_L1_FE: { value: -0.18, weight: w },
+            T1_head_neck_FE: { value: 0.18, weight: w },
+          };
+          for (const [jn, jv] of Object.entries(ikRes.jointValues)) {
+            upperJoints[jn] = { value: jv, weight: w };
+          }
+          controller.setPostureOverlay({ upperJoints });
+          if (sk.phaseTime >= reachDur && Math.abs(errH) <= 0.45) {
+            if (physics) {
+              physics.setKinematic(objNow.id, true, { carried: true, disableCreatureCollision: true });
+            }
+            carriedObject = {
+              id: objNow.id,
+              name: objNow.name,
+              archetype: objNow.archetype,
+              affordances: objNow.affordances,
+              massKg: objNow.massKg,
+              halfExtents: objNow.halfExtents,
+              attachOffset: { x: 0, y: 0, z: 0 },
+            };
+            lastPalmWorld = null;
+            emit('object_picked_up', {
+              id: objNow.id,
+              name: objNow.name,
+              archetype: objNow.archetype,
+              massKg: objNow.massKg,
+            });
+            sk.phase = 'lift';
+            sk.phaseTime = 0;
+          } else if (sk.phaseTime >= 1.6) {
+            finishActiveSkill('failed', 'blocked');
+          }
+        } else {
+          // Lift smoothly to carry pose
+          sk.phaseTime += dt;
+          const liftDur = 0.45;
+          const u = smoothstep(0, liftDur, sk.phaseTime);
+          controller.setCommand({ speed: 0, turnRate: 0, stop: false });
+          controller.setPostureOverlay({
+            upperJoints: {
+              shoulder_elv_r: { value: 0.44, weight: u },
+              elv_angle_r: { value: 0.96, weight: u },
+              shoulder_rot_r: { value: 0.18, weight: u },
+              elbow_flexion_r: { value: 1.05, weight: u },
+              T12_L1_FE: { value: 0, weight: u },
+            },
+          });
+          syncCarriedBody(dt);
+          if (sk.phaseTime >= liftDur) {
+            const palm = getCreaturePalmWorld();
+            const tfAfter = physics?.getTransform(objNow.id);
+            const carryErr = tfAfter
+              ? Math.hypot(tfAfter.position.x - palm.x, tfAfter.position.y - palm.y, tfAfter.position.z - palm.z)
+              : 0;
+            finishActiveSkill('done', null, {
+              objectId: objNow.id,
+              name: objNow.name,
+              ikErrorM: Number(sk.ikErrM.toFixed(4)),
+              carryErrorM: Number(carryErr.toFixed(4)),
+            });
+          }
+        }
+        break;
+      }
+
+      case 'drop': {
+        const dur = 0.35;
+        controller.setCommand({ speed: 0, turnRate: 0, stop: state.speed > 0.05 });
+        const u = smoothstep(0, dur, sk.elapsed);
+        controller.setPostureOverlay({
+          upperJoints: {
+            shoulder_elv_r: { value: 0.32, weight: 1 - u },
+            elbow_flexion_r: { value: 0.35, weight: 1 - u },
+          },
+        });
+        if (!sk.didAct && sk.elapsed >= 0.18) {
+          sk.didAct = true;
+          const rel = releaseCarriedObject(null, 'drop_skill');
+          sk.droppedName = rel?.name || sk.data.label;
+          sk.droppedId = rel?.id || sk.data.objectId;
+        }
+        if (sk.elapsed >= dur) {
+          finishActiveSkill('done', null, {
+            objectId: sk.droppedId || sk.data.objectId,
+            name: sk.droppedName || sk.data.label,
+          });
+        }
+        break;
+      }
+
+      case 'place': {
+        if (sk.phase === 'approach' && sk.data.approachPath) {
+          const distT = Math.hypot(sk.data.targetX - state.position.x, sk.data.targetZ - state.position.z);
+          if (distT <= 0.9) {
+            sk.phase = 'place_reach';
+            sk.phaseTime = 0;
+          } else {
+            const done = stepApproachPath(dt, sk.data.approachPath, sk.data.approachGoal, 1.0, true, 0.55);
+            if (done === 'blocked') {
+              finishActiveSkill('failed', state.blockedReason || 'blocked');
+              break;
+            }
+            if (done === true) {
+              sk.phase = 'place_reach';
+              sk.phaseTime = 0;
+            }
+          }
+        } else {
+          if (sk.phase === 'approach') {
+            sk.phase = 'place_reach';
+            sk.phaseTime = 0;
+          }
+          sk.phaseTime += dt;
+          const targetH = Math.atan2(-(sk.data.targetZ - state.position.z), sk.data.targetX - state.position.x);
+          const errH = wrapAngle(targetH - state.heading);
+          controller.setCommand({
+            speed: 0,
+            turnRate: Math.abs(errH) > 0.08 ? clamp(errH * 3.5, -1.7, 1.7) : 0,
+            stop: state.speed > 0.05,
+          });
+          const curPose = controller.getPose();
+          const placeY = sk.data.targetGroundH + (carriedObject?.halfExtents?.y ?? 0.2);
+          const ikRes = solveArmIk({
+            solver: controller.solver,
+            side: 'r',
+            targetWorld: { x: sk.data.targetX, y: placeY, z: sk.data.targetZ },
+            creaturePos: { x: state.position.x, baseY: state.baseY, z: state.position.z, heading: state.heading },
+            basePose: curPose,
+            seedArmJoints: sk.ikArmJoints,
+            maxIters: 16,
+          });
+          sk.ikArmJoints = ikRes.jointValues;
+          const w = smoothstep(0, 0.45, sk.phaseTime);
+          const upperJoints = { T12_L1_FE: { value: -0.15, weight: w } };
+          for (const [jn, jv] of Object.entries(ikRes.jointValues)) {
+            upperJoints[jn] = { value: jv, weight: w };
+          }
+          controller.setPostureOverlay({ upperJoints });
+          syncCarriedBody(dt);
+          if (!sk.didAct && sk.phaseTime >= 0.48) {
+            sk.didAct = true;
+            if (carriedObject && physics) {
+              const halfY = carriedObject.halfExtents?.y ?? 0.18;
+              physics.setNextKinematicTransform(
+                carriedObject.id,
+                { x: sk.data.targetX, y: sk.data.targetGroundH + halfY + 0.03, z: sk.data.targetZ },
+                yawQuat(state.heading)
+              );
+            }
+            releaseCarriedObject({ x: 0, y: -0.05, z: 0 }, 'place_skill');
+          }
+          if (sk.phaseTime >= 0.72) {
+            finishActiveSkill('done', null, {
+              objectId: sk.data.objectId,
+              x: Number(sk.data.targetX.toFixed(2)),
+              z: Number(sk.data.targetZ.toFixed(2)),
+            });
+          }
+        }
+        break;
+      }
+
+      case 'push': {
+        const objNow = getDynamicObjectById(sk.data.objectId);
+        if (!objNow) {
+          finishActiveSkill('failed', 'object_missing');
+          break;
+        }
+        if (sk.phase === 'approach') {
+          const done = stepApproachPath(dt, sk.data.approachPath, sk.data.approachGoal, 1.0, true, 0.55);
+          if (done === 'blocked') {
+            finishActiveSkill('failed', state.blockedReason || 'blocked');
+            break;
+          }
+          const dStand = Math.hypot(sk.data.approachGoal.x - state.position.x, sk.data.approachGoal.z - state.position.z);
+          if (done === true || dStand < 0.7) {
+            sk.phase = 'push';
+            sk.phaseTime = 0;
+          }
+        } else {
+          sk.phaseTime += dt;
+          const toObjH = Math.atan2(-(objNow.position.z - state.position.z), objNow.position.x - state.position.x);
+          const errH = wrapAngle(toObjH - state.heading);
+          const u = smoothstep(0, 0.25, sk.phaseTime);
+          controller.setCommand({
+            speed: Math.abs(errH) < 0.55 ? 0.95 : 0,
+            turnRate: clamp(errH * 3.5, -1.7, 1.7),
+            stop: false,
+          });
+          controller.setPostureOverlay({
+            upperJoints: {
+              pelvis_tilt: { value: -0.14, weight: u },
+              T12_L1_FE: { value: -0.16, weight: u },
+              shoulder_elv_r: { value: 1.32, weight: u },
+              shoulder_elv_l: { value: 1.32, weight: u },
+              elv_angle_r: { value: 1.35, weight: u },
+              elv_angle_l: { value: 1.35, weight: u },
+              elbow_flexion_r: { value: 0.38, weight: u },
+              elbow_flexion_l: { value: 0.38, weight: u },
+            },
+          });
+
+          const distToObj = Math.hypot(objNow.position.x - state.position.x, objNow.position.z - state.position.z);
+          const contactRange = Math.max(0.85, (objNow.halfExtents?.x ?? 0.3) + (objNow.halfExtents?.z ?? 0.3) + 0.65);
+          if (physics && distToObj <= contactRange && sk.phaseTime >= 0.18 && sk.phaseTime <= 1.2) {
+            // Physical push force via hands/KCC contact (~120 N impulse rate -> moves <=40kg objects solidly, heavy 250kg+ barely move)
+            const impMag = 140 * dt;
+            physics.applyImpulse(objNow.id, {
+              x: sk.data.pushDir.x * impMag,
+              y: impMag * 0.08,
+              z: sk.data.pushDir.z * impMag,
+            }, true);
+          }
+
+          if (sk.phaseTime >= 1.35) {
+            const after = getDynamicObjectById(objNow.id) || objNow;
+            const disp = Math.hypot(after.position.x - sk.data.startObjPos.x, after.position.z - sk.data.startObjPos.z);
+            const isHeavy = (objNow.massKg ?? 0) >= 120 || (Array.isArray(objNow.affordances) && objNow.affordances.includes('heavy'));
+            if (disp < 0.08 && (isHeavy || (objNow.massKg ?? 0) >= 60)) {
+              finishActiveSkill('failed', "can't budge", {
+                objectId: objNow.id,
+                name: objNow.name,
+                massKg: Number((objNow.massKg ?? 0).toFixed(1)),
+                displacementM: Number(disp.toFixed(3)),
+              });
+            } else {
+              finishActiveSkill('done', null, {
+                objectId: objNow.id,
+                name: objNow.name,
+                massKg: Number((objNow.massKg ?? 0).toFixed(1)),
+                displacementM: Number(disp.toFixed(3)),
+              });
+            }
+          }
+        }
+        break;
+      }
+
+      case 'sit_on': {
+        const objNow = getDynamicObjectById(sk.data.objectId);
+        if (!objNow) {
+          finishActiveSkill('failed', 'object_missing');
+          break;
+        }
+        if (sk.phase === 'approach') {
+          const done = stepApproachPath(dt, sk.data.approachPath, sk.data.approachGoal, 1.0, true, 0.55);
+          if (done === 'blocked') {
+            finishActiveSkill('failed', state.blockedReason || 'blocked');
+            break;
+          }
+          const dStand = Math.hypot(sk.data.approachGoal.x - state.position.x, sk.data.approachGoal.z - state.position.z);
+          if (done === true || dStand < 0.5) {
+            sk.phase = 'turn';
+            sk.phaseTime = 0;
+          }
+        } else if (sk.phase === 'turn') {
+          sk.phaseTime += dt;
+          const errH = wrapAngle(sk.data.seatHeading - state.heading);
+          controller.setCommand({
+            speed: 0,
+            turnRate: clamp(errH * 3.5, -1.8, 1.8),
+            stop: state.speed > 0.05,
+          });
+          if (Math.abs(errH) < 0.14 || sk.phaseTime >= 1.4) {
+            sk.phase = 'sit';
+            sk.phaseTime = 0;
+            sk.sitStartX = state.position.x;
+            sk.sitStartZ = state.position.z;
+          }
+        } else {
+          sk.phaseTime += dt;
+          const dur = sk.args.seconds ?? 4.0;
+          const w = smoothstep(0, 0.6, sk.phaseTime);
+          const seatAnchorX = objNow.position.x + Math.cos(sk.data.seatHeading) * 0.14;
+          const seatAnchorZ = objNow.position.z - Math.sin(sk.data.seatHeading) * 0.14;
+          const gH = terrain.sampleHeight(seatAnchorX, seatAnchorZ);
+          const seatWorldY = objNow.archetype === 'bench'
+            ? objNow.position.y + 0.045
+            : objNow.archetype === 'chair'
+              ? objNow.position.y + 0.03
+              : objNow.position.y + (objNow.halfExtents?.y ?? 0.22);
+
+          // Lower pelvis directly onto seat top (groundRefY controls resting elevation, pelvisTyOffset = 0 in standing vs lowered in sit)
+          const sitGroundRef = lerpNum(gH, seatWorldY - 0.52, w);
+          controller.setAirbornePose({
+            active: true,
+            x: lerpNum(sk.sitStartX, seatAnchorX, w),
+            z: lerpNum(sk.sitStartZ, seatAnchorZ, w),
+            heading: sk.data.seatHeading,
+            groundRefY: sitGroundRef,
+            pelvisAirOffsetY: 0,
+          });
+          // Re-enable KCC grounding smoothly while seated at elevated hip-to-seat level
+          controller.setAirbornePose({ active: false });
+          controller.setCommand({ speed: 0, turnRate: 0, stop: false });
+          controller.setPostureOverlay({
+            disableStancePin: true,
+            overrideFootGrounding: true,
+            groundRefY: sitGroundRef,
+            pelvisTyOffset: lerpNum(0, -0.42, w),
+            legJoints: {
+              hip_flexion_r: { value: 1.54, weight: w }, // ~88 deg
+              hip_flexion_l: { value: 1.54, weight: w },
+              knee_angle_r: { value: 1.56, weight: w }, // ~89 deg
+              knee_angle_l: { value: 1.56, weight: w },
+              ankle_angle_r: { value: -0.05, weight: w },
+              ankle_angle_l: { value: -0.05, weight: w },
+            },
+            upperJoints: {
+              pelvis_tilt: { value: 0.06, weight: w },
+              L5_S1_FE: { value: -0.05, weight: w },
+              shoulder_elv_r: { value: 0.24, weight: w },
+              shoulder_elv_l: { value: 0.24, weight: w },
+              elbow_flexion_r: { value: 0.58, weight: w },
+              elbow_flexion_l: { value: 0.58, weight: w },
+            },
+          });
+
+          if (sk.phaseTime >= dur) {
+            postureState = 'sitting';
+            seatedTargetRef = { id: objNow.id, groundRefY: sitGroundRef };
+            const postState = controller.getTelemetry();
+            activeSkill = null;
+            const out = {
+              skill: 'sit_on',
+              args: sk.args,
+              status: 'done',
+              reason: null,
+              durationSec: Number(sk.elapsed.toFixed(2)),
+              measured: {
+                posture: 'sitting',
+                objectId: objNow.id,
+                seatHeightM: Number((seatWorldY - gH).toFixed(3)),
+                pelvisY: Number(postState.position.y.toFixed(3)),
+                groundY: Number(gH.toFixed(3)),
+              },
+            };
+            recordOutcome(out);
+            emit('skill_end', out);
+          }
+        }
+        break;
+      }
+
+      case 'climb_onto': {
+        const objNow = getDynamicObjectById(sk.data.objectId);
+        if (!objNow) {
+          finishActiveSkill('failed', 'object_missing');
+          break;
+        }
+        if (sk.phase === 'approach') {
+          const done = stepApproachPath(dt, sk.data.approachPath, sk.data.approachGoal, 1.0, true, 0.6);
+          if (done === 'blocked') {
+            finishActiveSkill('failed', state.blockedReason || 'blocked');
+            break;
+          }
+          const dStand = Math.hypot(sk.data.approachGoal.x - state.position.x, sk.data.approachGoal.z - state.position.z);
+          if (done === true || dStand < 0.72) {
+            sk.phase = 'climb';
+            sk.phaseTime = 0;
+            sk.climbStartX = state.position.x;
+            sk.climbStartZ = state.position.z;
+            sk.climbStartGroundH = terrain.sampleHeight(state.position.x, state.position.z);
+          }
+        } else {
+          sk.phaseTime += dt;
+          const isMantle = sk.data.mode === 'mantle';
+          const dur = isMantle ? 1.15 : 0.75;
+          const u = smoothstep(0, dur, sk.phaseTime);
+          const climbH = Math.atan2(-(objNow.position.z - sk.climbStartZ), objNow.position.x - sk.climbStartX);
+          const topY = objNow.position.y + (objNow.halfExtents?.y ?? 0.35);
+          const arcLift = Math.sin(Math.PI * u) * (isMantle ? 0.18 : 0.12);
+          const curRefY = lerpNum(sk.climbStartGroundH, topY, smoothstep(0.18, 0.85, u));
+
+          controller.setAirbornePose({
+            active: true,
+            x: lerpNum(sk.climbStartX, objNow.position.x, smoothstep(0.2, 0.9, u)),
+            z: lerpNum(sk.climbStartZ, objNow.position.z, smoothstep(0.2, 0.9, u)),
+            heading: climbH,
+            groundRefY: curRefY,
+            pelvisAirOffsetY: arcLift,
+          });
+          controller.setPostureOverlay({
+            disableStancePin: true,
+            legJoints: {
+              hip_flexion_r: { value: isMantle ? 0.95 * Math.sin(Math.PI * u) : 0.85 * Math.sin(Math.PI * u), weight: 1 },
+              hip_flexion_l: { value: 0.45 * Math.sin(Math.PI * u), weight: 1 },
+              knee_angle_r: { value: 1.25 * Math.sin(Math.PI * u), weight: 1 },
+              knee_angle_l: { value: 0.65 * Math.sin(Math.PI * u), weight: 1 },
+            },
+            upperJoints: isMantle
+              ? {
+                  shoulder_elv_r: { value: 1.45 * (1 - smoothstep(0.55, 1.0, u)), weight: 1 },
+                  shoulder_elv_l: { value: 1.45 * (1 - smoothstep(0.55, 1.0, u)), weight: 1 },
+                  elbow_flexion_r: { value: 0.85 * Math.sin(Math.PI * u), weight: 1 },
+                  elbow_flexion_l: { value: 0.85 * Math.sin(Math.PI * u), weight: 1 },
+                  pelvis_tilt: { value: -0.22 * Math.sin(Math.PI * u), weight: 1 },
+                }
+              : {},
+          });
+
+          if (sk.phaseTime >= dur) {
+            controller.setAirbornePose({
+              active: true,
+              x: objNow.position.x,
+              z: objNow.position.z,
+              heading: climbH,
+              groundRefY: topY,
+              pelvisAirOffsetY: 0,
+            });
+            controller.setAirbornePose({ active: false });
+            postureState = 'perched';
+            seatedTargetRef = { id: objNow.id, groundRefY: topY };
+            controller.setPostureOverlay({
+              disableStancePin: true,
+              overrideFootGrounding: true,
+              groundRefY: topY,
+            });
+            activeSkill = null;
+            const out = {
+              skill: 'climb_onto',
+              args: sk.args,
+              status: 'done',
+              reason: null,
+              durationSec: Number(sk.elapsed.toFixed(2)),
+              measured: {
+                objectId: objNow.id,
+                mode: sk.data.mode,
+                topY: Number(topY.toFixed(3)),
+                climbHeightM: Number(sk.data.climbHeightM.toFixed(3)),
+              },
+            };
+            recordOutcome(out);
+            emit('skill_end', out);
+          }
+        }
+        break;
+      }
+
+      case 'use_tool': {
+        if (!carriedObject) {
+          finishActiveSkill('failed', 'no_tool');
+          break;
+        }
+        if (sk.phase === 'approach' && sk.data.approachPath) {
+          const distT = Math.hypot(sk.data.targetX - state.position.x, sk.data.targetZ - state.position.z);
+          if (distT <= 1.25) {
+            sk.phase = 'swing';
+            sk.phaseTime = 0;
+          } else {
+            const done = stepApproachPath(dt, sk.data.approachPath, sk.data.approachGoal, 1.0, true, 0.7);
+            if (done === 'blocked') {
+              finishActiveSkill('failed', state.blockedReason || 'blocked');
+              break;
+            }
+            if (done === true) {
+              sk.phase = 'swing';
+              sk.phaseTime = 0;
+            }
+          }
+        } else {
+          if (sk.phase === 'approach') {
+            sk.phase = 'swing';
+            sk.phaseTime = 0;
+          }
+          sk.phaseTime += dt;
+          const digH = terrain.sampleHeight(sk.data.targetX, sk.data.targetZ);
+          const targetHeading = Math.atan2(-(sk.data.targetZ - state.position.z), sk.data.targetX - state.position.x);
+          const errH = wrapAngle(targetHeading - state.heading);
+          controller.setCommand({
+            speed: 0,
+            turnRate: Math.abs(errH) > 0.08 ? clamp(errH * 3.8, -1.8, 1.8) : 0,
+            stop: state.speed > 0.05,
+          });
+
+          const swingDur = 1.05;
+          const u = clamp(sk.phaseTime / swingDur, 0, 1);
+          // Raise shovel (0..0.35), strike ground (0.35..0.62), follow-through/lift (0.62..1.0)
+          const strikeY = digH + 0.08;
+          const raiseY = digH + 0.72;
+          const tgtY = u < 0.35
+            ? lerpNum(digH + 0.45, raiseY, smoothstep(0, 0.35, u))
+            : u < 0.62
+              ? lerpNum(raiseY, strikeY, smoothstep(0.35, 0.62, u))
+              : lerpNum(strikeY, digH + 0.42, smoothstep(0.62, 1.0, u));
+
+          const curPose = controller.getPose();
+          const ikRes = solveArmIk({
+            solver: controller.solver,
+            side: 'r',
+            targetWorld: { x: sk.data.targetX, y: tgtY, z: sk.data.targetZ },
+            creaturePos: { x: state.position.x, baseY: state.baseY, z: state.position.z, heading: state.heading },
+            basePose: curPose,
+            seedArmJoints: sk.ikArmJoints,
+            maxIters: 14,
+          });
+          sk.ikArmJoints = ikRes.jointValues;
+          const trunkLean = u > 0.3 && u < 0.75 ? -0.22 * Math.sin(Math.PI * ((u - 0.3) / 0.45)) : 0;
+          const upperJoints = {
+            T12_L1_FE: { value: trunkLean, weight: 1 },
+            T1_head_neck_FE: { value: 0.2, weight: 1 },
+          };
+          for (const [jn, jv] of Object.entries(ikRes.jointValues)) {
+            upperJoints[jn] = { value: jv, weight: 1 };
+          }
+          controller.setPostureOverlay({ upperJoints });
+          syncCarriedBody(dt);
+
+          if (!sk.didAct && sk.phaseTime >= 0.62) {
+            sk.didAct = true;
+            const editRes = terrainEdits.addDig({ x: sk.data.targetX, z: sk.data.targetZ });
+            sk.digResult = editRes;
+            if (editRes.ok) {
+              if (typeof onDigVisual === 'function') {
+                onDigVisual({
+                  x: editRes.edit.x,
+                  z: editRes.edit.z,
+                  radius: editRes.edit.radius,
+                  centerHeight: editRes.centerHeight,
+                  bounds: editRes.bounds,
+                  kind: 'dig',
+                });
+              }
+              emit('terrain_dug', {
+                x: editRes.edit.x,
+                z: editRes.edit.z,
+                depthM: Math.abs(editRes.edit.delta),
+                centerHeight: editRes.centerHeight,
+                editCount: editRes.editCount,
+                toolId: carriedObject.id,
+              });
+            }
+          }
+
+          if (sk.phaseTime >= swingDur) {
+            if (!sk.digResult?.ok) {
+              finishActiveSkill('failed', sk.digResult?.reason || 'dig_failed');
+            } else {
+              finishActiveSkill('done', null, {
+                tool: 'dig',
+                x: sk.digResult.edit.x,
+                z: sk.digResult.edit.z,
+                centerHeight: Number(sk.digResult.centerHeight.toFixed(3)),
+                rawHeight: Number(sk.digResult.rawHeight.toFixed(3)),
+                editCount: sk.digResult.editCount,
+                rebuildMs: Number((sk.digResult.rebuildMs ?? 0).toFixed(2)),
+              });
+            }
+          }
+        }
+        break;
+      }
+
       default:
         finishActiveSkill('failed', 'unknown_active_skill');
         break;
     }
+  }
+
+  function lerpNum(a, b, t) {
+    return a + (b - a) * t;
+  }
+
+  function stepApproachPath(dt, path, finalGoal, speed = 1.0, allowScramble = true, arriveTol = 0.65) {
+    const sk = activeSkill;
+    const state = controller.getTelemetry();
+    if (!path || path.length === 0) return true;
+    const goal = path[sk.wpIndex] ?? finalGoal;
+    const dist = Math.hypot(goal.x - state.position.x, goal.z - state.position.z);
+    if (dist < arriveTol) {
+      if (sk.wpIndex < path.length - 1) {
+        sk.wpIndex++;
+      } else {
+        return true;
+      }
+    }
+    const curGoal = path[sk.wpIndex] ?? finalGoal;
+    const targetH = Math.atan2(-(curGoal.z - state.position.z), curGoal.x - state.position.x);
+    const err = wrapAngle(targetH - state.heading);
+    if (state.blocked) {
+      sk.blockedTimer += dt;
+      if (sk.blockedTimer > 1.8) return 'blocked';
+      controller.setCommand({ speed: 0, turnRate: err >= 0 ? 1.5 : -1.5, stop: false, scramble: allowScramble });
+      return false;
+    }
+    sk.blockedTimer = 0;
+    const turnRate = clamp(err * 2.8, -1.85, 1.85);
+    const rem = Math.hypot(finalGoal.x - state.position.x, finalGoal.z - state.position.z);
+    const desiredSpeed = Math.abs(err) > 0.45 ? 0 : clamp(speed * Math.cos(err) * Math.min(1, rem / 1.5 + 0.4), 0.4, speed);
+    controller.setCommand({ speed: desiredSpeed, turnRate, stop: false, scramble: allowScramble });
+    return false;
   }
 
   function step(dt) {
@@ -1111,16 +2350,58 @@ export function createSkillExecutor({
     if (activeSkill) {
       stepActiveSkill(dt);
     } else if (postureState === 'standing') {
-      // Gentle upright stop/idle command
+      // Hold natural right-arm carry pose if carrying an item while idle/walking
+      if (carriedObject) {
+        controller.setPostureOverlay({
+          upperJoints: {
+            shoulder_elv_r: 0.42,
+            elv_angle_r: 0.95,
+            shoulder_rot_r: 0.16,
+            elbow_flexion_r: 1.02,
+          },
+        });
+      }
       controller.setCommand({ speed: 0, turnRate: 0, stop: false });
+    } else if ((postureState === 'sitting' || postureState === 'perched') && seatedTargetRef) {
+      // Keep sitting / perched overlay locked to current surface height
+      const curState = controller.getTelemetry();
+      if (postureState === 'sitting') {
+        controller.setPostureOverlay({
+          disableStancePin: true,
+          overrideFootGrounding: true,
+          groundRefY: seatedTargetRef.groundRefY,
+          pelvisTyOffset: -0.42,
+          legJoints: {
+            hip_flexion_r: 1.54,
+            hip_flexion_l: 1.54,
+            knee_angle_r: 1.56,
+            knee_angle_l: 1.56,
+            ankle_angle_r: -0.05,
+            ankle_angle_l: -0.05,
+          },
+        });
+      } else {
+        const objNow = getDynamicObjectById(seatedTargetRef.id);
+        const topY = objNow ? objNow.position.y + (objNow.halfExtents?.y ?? 0.35) : seatedTargetRef.groundRefY;
+        controller.setPostureOverlay({
+          disableStancePin: true,
+          overrideFootGrounding: true,
+          groundRefY: topY,
+        });
+      }
+      controller.setCommand({ speed: 0, turnRate: 0, stop: curState.speed > 0.05 });
     }
   }
 
   function reset() {
+    if (carriedObject) {
+      releaseCarriedObject({ x: 0, y: 0, z: 0 }, 'reset');
+    }
     clearMotionOverrides();
     activeSkill = null;
     planQueue = [];
     postureState = 'standing';
+    seatedTargetRef = null;
     attentionOverlay = null;
     lastInterruption = null;
   }
@@ -1132,6 +2413,10 @@ export function createSkillExecutor({
     setPlan,
     interruptActive,
     triggerAttentionCue,
+    syncCarriedBody,
+    releaseCarriedObject,
+    getCarriedObject: () => (carriedObject ? { ...carriedObject } : null),
+    listDynamicObjects,
     step,
     reset,
     getLandmarks,
@@ -1142,7 +2427,7 @@ export function createSkillExecutor({
             args: activeSkill.args,
             elapsed: Number(activeSkill.elapsed.toFixed(2)),
             label: activeSkill.data?.label ?? null,
-            phase: activeSkill.name === 'jump' ? activeSkill.jumpPhase : null,
+            phase: activeSkill.name === 'jump' ? activeSkill.jumpPhase : activeSkill.phase,
           }
         : null,
     getQueueLength: () => planQueue.length,

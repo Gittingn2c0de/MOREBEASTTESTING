@@ -79,6 +79,46 @@ export const SKILL_CATALOG = Object.freeze({
     args: '{ keyframes: [{ t: 0..3, joints: { jointName: rad } }] (<=8) }',
     description: 'Perform an expressive custom kinematic movement within joint and balance limits.',
   },
+  inspect: {
+    name: 'inspect',
+    args: '{ object: string }',
+    description: 'Approach an object to 1.5 m, look closely at it, and inspect its affordances and mass.',
+  },
+  pickup: {
+    name: 'pickup',
+    args: '{ object: string }',
+    description: 'Approach a graspable object (<= 25 kg, within reach/travel), reach to it, and lift into carry pose.',
+  },
+  drop: {
+    name: 'drop',
+    args: '{}',
+    description: 'Release the currently carried object gently onto the ground.',
+  },
+  place: {
+    name: 'place',
+    args: '{ x?: number, z?: number, target?: string|{x,z} }',
+    description: 'Carry and set down the held object carefully at a target spot.',
+  },
+  push: {
+    name: 'push',
+    args: '{ object: string, dir?: number|"forward"|"north"|"south"|"east"|"west" }',
+    description: 'Walk up and push a movable object with hands and body.',
+  },
+  sit_on: {
+    name: 'sit_on',
+    args: '{ object: string, seconds?: 2..12 }',
+    description: 'Approach a sittable object (bench, chair, log), turn, and sit cleanly on it.',
+  },
+  climb_onto: {
+    name: 'climb_onto',
+    args: '{ object: string }',
+    description: 'Step up or mantle onto a climbable object up to 0.9 m high.',
+  },
+  use_tool: {
+    name: 'use_tool',
+    args: '{ tool: "dig", x?: number, z?: number, target?: string|{x,z} }',
+    description: 'Swing the carried tool at a ground target (e.g. dig a hole with a carried shovel).',
+  },
 });
 
 export const SKILL_NAMES = Object.freeze(Object.keys(SKILL_CATALOG));
@@ -294,6 +334,64 @@ export function resolveTargetSpec(args = {}, state, context = {}) {
   return { ok: false, reason: 'missing_target' };
 }
 
+/**
+ * Resolve a dynamic/interactive object reference (id, archetype, name, or partial match)
+ * ordered closest to the creature (or filtered by required affordance if omitted).
+ */
+export function resolveObjectTarget(objectRef, state, dynamicObjects = [], opts = {}) {
+  const list = Array.isArray(dynamicObjects) ? dynamicObjects.filter(Boolean) : [];
+  if (list.length === 0) {
+    return { ok: false, reason: 'unknown_object' };
+  }
+
+  const posX = state?.position?.x ?? 0;
+  const posZ = state?.position?.z ?? 0;
+  const reqAff = opts.requiredAffordance || null;
+  const q = typeof objectRef === 'string' ? objectRef.trim().toLowerCase() : '';
+
+  const distOf = (o) => Math.hypot((o.position?.x ?? 0) - posX, (o.position?.z ?? 0) - posZ);
+
+  if (!q) {
+    const filtered = reqAff
+      ? list.filter((o) => Array.isArray(o.affordances) && o.affordances.includes(reqAff))
+      : list;
+    if (filtered.length === 0) {
+      return { ok: false, reason: 'unknown_object' };
+    }
+    filtered.sort((a, b) => distOf(a) - distOf(b));
+    return { ok: true, object: filtered[0] };
+  }
+
+  // Exact ID match
+  const exactId = list.find((o) => String(o.id || '').toLowerCase() === q);
+  if (exactId) return { ok: true, object: exactId };
+
+  // Archetype or exact name match
+  const archMatches = list.filter((o) => {
+    const arch = String(o.archetype || '').toLowerCase();
+    const nm = String(o.name || '').toLowerCase();
+    return arch === q || nm === q;
+  });
+  if (archMatches.length > 0) {
+    archMatches.sort((a, b) => distOf(a) - distOf(b));
+    return { ok: true, object: archMatches[0] };
+  }
+
+  // Substring match (e.g. "shovel" in "Garden Shovel", "bench" in "Park Bench")
+  const subMatches = list.filter((o) => {
+    const arch = String(o.archetype || '').toLowerCase();
+    const nm = String(o.name || '').toLowerCase();
+    const id = String(o.id || '').toLowerCase();
+    return nm.includes(q) || arch.includes(q) || id.includes(q) || q.includes(arch && arch.length > 2 ? arch : '___');
+  });
+  if (subMatches.length > 0) {
+    subMatches.sort((a, b) => distOf(a) - distOf(b));
+    return { ok: true, object: subMatches[0] };
+  }
+
+  return { ok: false, reason: `unknown_object:${objectRef}` };
+}
+
 export function findNearestShorePoint(terrain, pos, intoWater = false) {
   if (!terrain) return null;
   let best = null;
@@ -409,6 +507,53 @@ export function sanitizeSkillArgs(skillName, rawArgs = {}) {
       args.distance_m = cd;
       if (args.dir_deg !== undefined && !Number.isFinite(Number(args.dir_deg))) {
         delete args.dir_deg;
+      }
+      break;
+    }
+    case 'inspect':
+    case 'pickup':
+    case 'climb_onto': {
+      if (args.object !== undefined) {
+        args.object = String(args.object).trim();
+      } else if (args.target !== undefined) {
+        args.object = String(args.target).trim();
+      }
+      break;
+    }
+    case 'sit_on': {
+      if (args.object !== undefined) {
+        args.object = String(args.object).trim();
+      } else if (args.target !== undefined) {
+        args.object = String(args.target).trim();
+      }
+      if (args.seconds !== undefined) {
+        const sec = Number(args.seconds);
+        args.seconds = clamp(Number.isFinite(sec) ? sec : 4.0, 1.5, 16);
+      }
+      break;
+    }
+    case 'push': {
+      if (args.object !== undefined) {
+        args.object = String(args.object).trim();
+      } else if (args.target !== undefined) {
+        args.object = String(args.target).trim();
+      }
+      if (args.dir !== undefined && typeof args.dir === 'number' && !Number.isFinite(args.dir)) {
+        delete args.dir;
+      }
+      break;
+    }
+    case 'use_tool': {
+      args.tool = String(args.tool || 'dig').trim().toLowerCase();
+      if (args.x !== undefined) {
+        const nx = Number(args.x);
+        if (Number.isFinite(nx)) args.x = nx;
+        else delete args.x;
+      }
+      if (args.z !== undefined) {
+        const nz = Number(args.z);
+        if (Number.isFinite(nz)) args.z = nz;
+        else delete args.z;
       }
       break;
     }

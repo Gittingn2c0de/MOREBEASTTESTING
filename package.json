@@ -15,6 +15,7 @@
   "dependencies": {
     "@dimforge/rapier3d-compat": "0.21.0",
     "@google/genai": "3.6.1",
+    "@mediapipe/tasks-vision": "0.10.21",
     "@tailwindcss/vite": "^4.3.3",
     "@types/three": "0.172.0",
     "@vitejs/plugin-react": "^6.1.1",

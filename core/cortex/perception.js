@@ -118,8 +118,15 @@ export function sampleTerrainContext(terrain, placement, state, summits = []) {
   };
 }
 
+function classifyMassClass(massKg = 1) {
+  if (massKg <= 5) return 'light';
+  if (massKg <= 25) return 'carryable';
+  if (massKg <= 80) return 'pushable';
+  return 'heavy';
+}
+
 /**
- * Build full C1 Perception Report JSON.
+ * Build full C1/I1 Perception Report JSON.
  */
 export function buildPerceptionReport({
   controller,
@@ -132,6 +139,8 @@ export function buildPerceptionReport({
   drives,
   personality,
   memory = [],
+  overseerHands = null,
+  dynamicObjects = null,
 }) {
   const state = controller.getTelemetry();
   const headingDeg = Math.round(wrapDeg((state.heading * 180) / Math.PI));
@@ -170,6 +179,36 @@ export function buildPerceptionReport({
     .sort((a, b) => a.distance_m - b.distance_m)
     .slice(0, 10);
 
+  const nav = placement?.navigation;
+  const carried = executor?.getCarriedObject?.() || null;
+  const rawDyn = Array.isArray(dynamicObjects)
+    ? dynamicObjects
+    : (executor?.listDynamicObjects?.() || []);
+  const nearby_objects = rawDyn
+    .map((o) => {
+      const dist = Math.hypot((o.position?.x ?? 0) - state.position.x, (o.position?.z ?? 0) - state.position.z);
+      const bDeg = bearingDegBetween(state.position.x, state.position.z, o.position?.x ?? 0, o.position?.z ?? 0);
+      const relDeg = wrapDeg(bDeg - headingDeg);
+      const massKg = Number((o.massKg ?? 1).toFixed(1));
+      const reachable = dist <= 28 && (!nav || Boolean(nav.isTraversable(o.position?.x ?? 0, o.position?.z ?? 0, { allowScramble: true })) || dist <= 3.5);
+      return {
+        id: o.id,
+        name: o.name,
+        archetype: o.archetype || null,
+        affordances: Array.isArray(o.affordances) ? [...o.affordances] : [],
+        mass_kg: massKg,
+        mass_class: classifyMassClass(massKg),
+        distance_m: Number(dist.toFixed(2)),
+        bearing_deg: Math.round(bDeg),
+        rel_bearing_deg: Math.round(relDeg),
+        reachable,
+        carried: Boolean(o.isCarried || carried?.id === o.id),
+      };
+    })
+    .filter((o) => o.carried || o.distance_m <= 28)
+    .sort((a, b) => a.distance_m - b.distance_m)
+    .slice(0, 12);
+
   const active = executor?.getActiveSkill?.();
   return {
     self: {
@@ -184,10 +223,20 @@ export function buildPerceptionReport({
       mood: state.mood || 'calm',
       posture: executor?.getPostureState?.() || 'standing',
       current_skill: active ? active.name : null,
+      carrying: carried
+        ? {
+            id: carried.id,
+            name: carried.name,
+            archetype: carried.archetype || null,
+            affordances: Array.isArray(carried.affordances) ? [...carried.affordances] : [],
+          }
+        : null,
       last_outcomes: (executor?.getLastOutcomes?.() || []).slice(-5),
     },
     terrain: terrainReport,
     threat: nearestThreat,
+    overseer_hands: overseerHands || { active_count: 0, hands: [] },
+    nearby_objects,
     landmarks,
     recent_events: recentEvents.slice(-10),
     drives: {

@@ -23,6 +23,17 @@ import {
 import { createBrainClient } from './core/brain/brainClient.js';
 import { createNeuralWalker } from './core/brain/neuralWalker.js';
 import { createPhysicsWorld } from './core/physics/world.js';
+import { createObjectSpawner } from './core/objects/spawner.js';
+import { createObjectMeshFactory } from './render/objects/builder.js';
+import { createObjectEffects } from './render/objects/effects.js';
+import { createDirector } from './core/director/director.js';
+import { createSpeechController } from './render/voice/speechInput.js';
+import { createMouseSource, createReplaySource } from './core/hands/sources.js';
+import { createHandPhysicsController } from './core/hands/physicsHands.js';
+import { createMediaPipeSource } from './render/hands/mediapipeSource.js';
+import { createHandView } from './render/hands/handView.js';
+import { createTerrainEditsManager } from './core/terrain/terrainEdits.js';
+import { createReactionsController } from './core/body/reactions.js';
 
 function detectSoftwareWebGL() {
   try {
@@ -146,6 +157,36 @@ async function init() {
   const physDropSphereBtn = document.getElementById('phys-drop-sphere');
   const physDropCylBtn = document.getElementById('phys-drop-cyl');
   const physClearBtn = document.getElementById('phys-clear-bodies');
+  const objShakeCb = document.getElementById('obj-shake-cb');
+  const objAudioCb = document.getElementById('obj-audio-cb');
+  const objSpawnForm = document.getElementById('obj-spawn-form');
+  const objSpawnInput = document.getElementById('obj-spawn-input');
+  const debugLastSpecEl = document.getElementById('debug-last-spec');
+  const persObedSlider = document.getElementById('pers-obedience');
+  const persObedValEl = document.getElementById('pers-obedience-val');
+  const persCurSlider = document.getElementById('pers-curiosity');
+  const persCurValEl = document.getElementById('pers-curiosity-val');
+  const persFearSlider = document.getElementById('pers-fearfulness');
+  const persFearValEl = document.getElementById('pers-fearfulness-val');
+  const persResetBtn = document.getElementById('pers-reset-btn');
+  const handsModeSelect = document.getElementById('hands-mode-select');
+  const handsSourceSelect = document.getElementById('hands-source-select');
+  const handsDepthSelect = document.getElementById('hands-depth-select');
+  const handsCalibBtn = document.getElementById('hands-calib-btn');
+  const handsScaleSlider = document.getElementById('hands-scale-slider');
+  const handsScaleValEl = document.getElementById('hands-scale-val');
+  const handsSnapCb = document.getElementById('hands-snap-cb');
+  const handsMirrorCb = document.getElementById('hands-mirror-cb');
+  const handsPreviewCb = document.getElementById('hands-preview-cb');
+  const debugHandsGestureEl = document.getElementById('debug-hands-gesture');
+  const debugHandsPerfEl = document.getElementById('debug-hands-perf');
+  const debugHandsNoteEl = document.getElementById('debug-hands-note');
+  const handCamCardEl = document.getElementById('hand-cam-card');
+  const handCamStatusEl = document.getElementById('hand-cam-status');
+  const handCamHideBtn = document.getElementById('hand-cam-hide-btn');
+  const handCamOffBtn = document.getElementById('hand-cam-off-btn');
+  const handCamPreviewCanvas = document.getElementById('hand-cam-preview');
+  const handCamNoteEl = document.getElementById('hand-cam-note');
 
   if (!container || !wireframeBtn || !debugBtn || !regenerateBtn) {
     return;
@@ -239,19 +280,35 @@ async function init() {
   physicsBodiesGroup.name = 'PhysicsDynamicBodiesGroup';
   scene.add(physicsBodiesGroup);
   const dynamicVisualMap = new Map();
+  const pendingVisualMap = new Map();
 
   function removeDynamicVisual(id) {
+    objectEffects?.removeShimmer(id);
+    const pEntry = pendingVisualMap.get(id);
+    if (pEntry) {
+      physicsBodiesGroup.remove(pEntry.mesh);
+      pEntry.dispose();
+      pendingVisualMap.delete(id);
+    }
     const entry = dynamicVisualMap.get(id);
     if (!entry) return;
     physicsBodiesGroup.remove(entry.mesh);
-    entry.disposables.forEach((d) => d.dispose());
+    if (typeof entry.dispose === 'function') {
+      entry.dispose();
+    } else if (entry.disposables) {
+      entry.disposables.forEach((d) => d.dispose());
+    }
     dynamicVisualMap.delete(id);
   }
 
   function clearAllDynamicVisuals() {
+    for (const id of Array.from(pendingVisualMap.keys())) {
+      removeDynamicVisual(id);
+    }
     for (const id of Array.from(dynamicVisualMap.keys())) {
       removeDynamicVisual(id);
     }
+    objectEffects?.clearAll();
   }
 
   function buildMaterialForDensity(density = 650, customColor = null) {
@@ -341,6 +398,32 @@ async function init() {
     }
   }
 
+  const objectMeshFactory = createObjectMeshFactory({ isSoftwareGl, renderer });
+  const objectEffects = createObjectEffects({
+    scene,
+    camera: camRig.camera,
+    getHeightAt: (x, z) => terrain.heightAccess.getHeight(x, z),
+  });
+
+  function updateLastSpecDebugPanel() {
+    if (!debugLastSpecEl) return;
+    const last = objectSpawner?.getLastSpecRecord();
+    if (!last) {
+      debugLastSpecEl.textContent = 'Last Spec: none';
+      return;
+    }
+    if (!last.valid || !last.spec) {
+      debugLastSpecEl.textContent = `Last Spec (${last.source || 'text'}): REJECTED - ${last.reason || 'invalid'}`;
+      return;
+    }
+    const s = last.spec;
+    const clampTxt = last.changes?.length ? `\nclamps: ${last.changes.join('; ')}` : '';
+    debugLastSpecEl.textContent =
+      `Last Spec [${last.source}]: ${s.name}${s.archetype ? ` (${s.archetype})` : ''}\n` +
+      `parts=${s.parts.length} mass=${s.physics.mass_kg}kg bbox=[${last.stats?.bbox?.join('x')}]m spawn=${s.spawn.mode}\n` +
+      `affordances=[${s.affordances.join(', ')}]${clampTxt}`;
+  }
+
   const physicsWorld = createPhysicsWorld({
     seed: currentSeed,
     heightAccess: terrain.heightAccess,
@@ -370,33 +453,190 @@ async function init() {
 
   const creatureLabel = createCreatureLabel(container);
   let cortex = null;
-  let skillExecutor = createSkillExecutor({
-    controller,
-    terrain,
-    placement,
-    summits: goalPlanner.summits,
-    seed: currentSeed,
-    visitTracker: goalPlanner.visitTracker,
-    onEvent: (ev) => {
-      if (cortex) cortex.handleExecutorEvent(ev);
-      if (thoughtLog) thoughtLog.updateInspector();
+  let handsController = null;
+  let reactionsController = null;
+  let debugOverlayRef = null;
+
+  const terrainEdits = createTerrainEditsManager({
+    heightAccess: terrain.heightAccess,
+    navigation: placement.navigation,
+    physicsWorld,
+    onTerrainEdited: ({ bounds, edit }) => {
+      terrainMesh.updateRegion(terrain, bounds);
+      debugOverlayRef?.updateWalkabilityRegion?.(bounds);
+      if (edit?.kind === 'dig') {
+        const cy = terrain.heightAccess.getHeight(edit.x, edit.z);
+        objectEffects.triggerDigBurst({ x: edit.x, y: cy, z: edit.z }, edit.radius);
+        objectEffects.spawnSoilMound(edit.x + edit.radius * 0.9, edit.z + edit.radius * 0.3, null, 0.95);
+      } else if (edit?.kind === 'impact_crater') {
+        const cy = terrain.heightAccess.getHeight(edit.x, edit.z);
+        objectEffects.triggerDigBurst({ x: edit.x, y: cy, z: edit.z }, edit.radius);
+      }
     },
   });
+
+  const objectSpawner = createObjectSpawner({
+    seed: currentSeed,
+    physicsWorld,
+    heightAccess: terrain.heightAccess,
+    objectsList: placement.objects,
+    getCreatureState: () => controller.getTelemetry(),
+    getHandTarget: () => (handsController ? handsController.getActivePinchTarget() : null),
+    fetchRemoteSpec: async (text) => {
+      const resp = await fetch('/api/objects/spec', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text }),
+      });
+      if (!resp.ok) {
+        const body = await resp.json().catch(() => ({}));
+        throw new Error(body.error || `HTTP ${resp.status}`);
+      }
+      return resp.json();
+    },
+    onVisualSpawn: (id, spec, meta) => {
+      objectEffects.removeShimmer(id);
+      const pendingPrev = pendingVisualMap.get(id);
+      if (pendingPrev) {
+        physicsBodiesGroup.remove(pendingPrev.mesh);
+        pendingPrev.dispose();
+        pendingVisualMap.delete(id);
+      }
+      if (meta?.pending) {
+        const halfY = spec.parts ? 0.5 : 0.4;
+        if (meta.mode === 'drop' || meta.mode === 'throw') {
+          objectEffects.spawnShimmer(id, meta.position.x, meta.position.y, meta.position.z, 'drop', halfY);
+        } else {
+          const built = objectMeshFactory.buildVisualForSpec(spec);
+          built.group.position.set(meta.position.x, meta.position.y, meta.position.z);
+          built.setDissolve(1.0, 0x38bdf8);
+          physicsBodiesGroup.add(built.group);
+          pendingVisualMap.set(id, { mesh: built.group, setDissolve: built.setDissolve, dispose: built.dispose });
+          objectEffects.spawnMaterializeBurst(meta.position.x, meta.position.y, meta.position.z, 0.5);
+        }
+        return;
+      }
+      // Activated physical mesh
+      removeDynamicVisual(id);
+      const built = objectMeshFactory.buildVisualForSpec(spec);
+      const tr = physicsWorld.getTransform(id);
+      if (tr) {
+        built.group.position.set(tr.position.x, tr.position.y, tr.position.z);
+        built.group.quaternion.set(tr.rotation.x, tr.rotation.y, tr.rotation.z, tr.rotation.w);
+      }
+      built.setDissolve(0);
+      physicsBodiesGroup.add(built.group);
+      dynamicVisualMap.set(id, { mesh: built.group, setDissolve: built.setDissolve, dispose: built.dispose });
+    },
+    onVisualUpdate: (id, state) => {
+      if (state.pending) {
+        const p = pendingVisualMap.get(id);
+        if (p) {
+          p.setDissolve(Math.max(0, 1 - (state.materializeProgress ?? 1)), 0x38bdf8);
+        }
+      } else if (state.dissolve !== undefined) {
+        const entry = dynamicVisualMap.get(id);
+        if (entry?.setDissolve) {
+          entry.setDissolve(state.dissolve, 0xfbbf24);
+        }
+      }
+    },
+    onVisualRemove: (id) => {
+      removeDynamicVisual(id);
+    },
+    onDustBurst: (pos, energyJ) => {
+      objectEffects.triggerDustBurst(pos, energyJ);
+    },
+    onEvent: (ev) => {
+      if (ev.type === 'object_activated') {
+        thoughtLog.addEntry({
+          badge: 'WORLD',
+          text: `Object active: ${ev.name} (${ev.mass_kg} kg) [${ev.affordances.join(', ')}]`,
+          detail: ev,
+        });
+      } else if (ev.type === 'object_refused' || ev.type === 'object_rejected' || ev.type === 'object_error') {
+        thoughtLog.addEntry({
+          badge: 'RULE',
+          text: `Object spawn skipped: ${ev.reason}`,
+          detail: ev,
+        });
+      } else if (ev.type === 'object_impact') {
+        thoughtLog.addEntry({
+          badge: 'WORLD',
+          text: `Impact: ${ev.name} @ ${ev.speedMps} m/s (${ev.energyJ} J)`,
+          detail: ev,
+        });
+      }
+      updateLastSpecDebugPanel();
+    },
+  });
+
+  function buildSkillExecutorForWorld() {
+    return createSkillExecutor({
+      controller,
+      terrain,
+      placement,
+      summits: goalPlanner.summits,
+      seed: currentSeed,
+      visitTracker: goalPlanner.visitTracker,
+      physics: physicsWorld,
+      objectSpawner,
+      terrainEdits,
+      onEvent: (ev) => {
+        if (cortex) cortex.handleExecutorEvent(ev);
+        if (thoughtLog) thoughtLog.updateInspector();
+      },
+    });
+  }
+
+  let skillExecutor = buildSkillExecutorForWorld();
 
   function getOverseerPos() {
     return { x: camRig.camera.position.x, z: camRig.camera.position.z };
   }
 
+  let director = null;
+  let speechController = null;
+
   const thoughtLogEl = document.getElementById('thought-log');
   const thoughtLog = createThoughtLogPanel(thoughtLogEl, {
-    onSubmitUtterance: (text) => {
-      if (cortex) {
+    onSubmitUtterance: (text, meta = {}) => {
+      if (director) {
+        void director.processUtterance(text, {
+          overseerPos: getOverseerPos(),
+          source: meta?.source || 'typed',
+        });
+      } else if (cortex) {
         cortex.submitUtterance(text, getOverseerPos());
       }
     },
     onProviderChange: (mode) => {
       providerManuallySelected = true;
       if (cortex) cortex.setProviderMode(mode);
+    },
+    onDirectorToggle: (flag) => {
+      if (director) director.setEnabled(flag);
+      thoughtLog.addEntry({
+        badge: 'RULE',
+        text: flag
+          ? 'Director enabled: utterances route to world + creature.'
+          : 'Director disabled: utterances route directly to creature with zero world edits.',
+      });
+    },
+    onMicDown: () => {
+      speechController?.startPushToTalk();
+    },
+    onMicUp: () => {
+      speechController?.stopPushToTalk();
+    },
+    onMicClick: () => {
+      speechController?.toggleContinuousListening();
+    },
+    onLanguageChange: (lang) => {
+      speechController?.setLanguage(lang);
+    },
+    onContinuousChange: (flag) => {
+      speechController?.setContinuous(flag);
     },
     getInspectorState: () => (cortex ? cortex.getInspectorState() : null),
   });
@@ -410,11 +650,347 @@ async function init() {
     physics: physicsWorld,
     summits: goalPlanner.summits,
     providerMode: 'mock',
+    getHandPerception: () => (handsController ? handsController.getPerceptionSummary() : null),
     onLog: (entry) => {
       thoughtLog.addEntry(entry);
       thoughtLog.updateInspector();
     },
   });
+
+  function buildDirectorWorldSummary() {
+    const ct = controller.getTelemetry();
+    const activeIds = objectSpawner.getActiveIds();
+    const nearbyObjects = [];
+    for (const id of activeIds) {
+      const rec = objectSpawner.getRecord(id);
+      const tr = physicsWorld.getTransform(id);
+      if (!rec || !tr) continue;
+      const dist = Math.hypot(tr.position.x - ct.position.x, tr.position.z - ct.position.z);
+      if (dist <= 28) {
+        nearbyObjects.push({
+          id,
+          name: rec.spec?.name || 'object',
+          archetype: rec.spec?.archetype || null,
+          distance_m: Number(dist.toFixed(1)),
+          affordances: rec.spec?.affordances || [],
+        });
+      }
+    }
+    return {
+      creature: {
+        position: [Number(ct.position.x.toFixed(1)), Number(ct.position.y.toFixed(1)), Number(ct.position.z.toFixed(1))],
+        mood: ct.mood || 'calm',
+        state: ct.state,
+        water_distance_m: Number(terrain.sampleHeight(ct.position.x, ct.position.z).toFixed(1)),
+      },
+      objectCount: activeIds.length + objectSpawner.getPendingIds().length,
+      maxObjects: 40,
+      nearbyObjects: nearbyObjects.slice(0, 8),
+    };
+  }
+
+  // H1 Overseer Hands: sources (mouse, replay, local webcam) + ghost renderer + physics hand controller
+  const handView = createHandView(scene);
+  const mouseHandSource = createMouseSource();
+  const replayHandSource = createReplaySource();
+  let webcamHandStats = { running: false, delegate: 'none', avgDetectMs: 0, error: null };
+  const webcamHandSource = createMediaPipeSource({
+    previewCanvas: handCamPreviewCanvas,
+    onStatus: (st) => {
+      webcamHandStats = st;
+      if (handCamStatusEl) {
+        handCamStatusEl.textContent = st.error
+          ? 'Camera fallback'
+          : (st.running ? `Camera on (local · ${st.delegate})` : (st.starting ? 'Starting camera...' : 'Camera off'));
+      }
+      if (st.error && debugHandsNoteEl) {
+        debugHandsNoteEl.textContent = st.error;
+      }
+      if (st.error && handCamNoteEl) {
+        handCamNoteEl.textContent = st.error;
+      }
+    },
+  });
+
+  let handSourceMode = 'off'; // 'off' | 'mouse' | 'webcam' | 'replay'
+  let latestRawHandFrame = null;
+  let lastHandStepResult = { hands: [], speedCapMps: 15, throwCapMps: 40 };
+  let showCameraPreview = true;
+
+  handsController = createHandPhysicsController({
+    physicsWorld,
+    heightAccess: terrain.heightAccess,
+    getCreatureState: () => controller.getTelemetry(),
+    onTerrainPoke: ({ x, z, mode }) => {
+      terrainEdits.addHandPoke({ x, z, mode, forceRebuild: false });
+    },
+    onPerceptionEvent: (ev) => {
+      if (cortex) {
+        const summary = ev.objectId
+          ? `${ev.hand} ${ev.type.replace('hand_', '')} ${ev.name || ev.objectId}${ev.speed_mps ? ` @ ${ev.speed_mps}m/s` : ''}`
+          : `${ev.hand} ${ev.type.replace('hand_', '')}${ev.distance_m !== undefined ? ` (${ev.distance_m}m)` : ''}`;
+        cortex.pushExternalEvent(ev.type, summary, ev, true);
+      }
+    },
+    onHandLifecycle: (ev) => {
+      if (ev.type === 'hand_grabbed' || ev.type === 'hand_threw' || ev.type === 'hand_grabbed_creature') {
+        thoughtLog.addEntry({
+          badge: 'WORLD',
+          text: ev.type === 'hand_grabbed_creature'
+            ? `Hand ${ev.hand} pinched & lifted creature`
+            : `Hand ${ev.hand} ${ev.type === 'hand_grabbed' ? 'grabbed' : 'threw'} ${ev.objectId}${ev.speed ? ` (${ev.speed} m/s)` : ''}`,
+        });
+      }
+    },
+  });
+
+  function buildReactionsForWorld() {
+    return createReactionsController({
+      controller,
+      skillExecutor,
+      physicsWorld,
+      handController: handsController,
+      navigation: placement.navigation,
+      terrain,
+      onEvent: (ev) => {
+        if (cortex) {
+          cortex.pushExternalEvent(ev.type, `${ev.type.replace('creature_', '')}${ev.reaction ? `: ${ev.reaction}` : ''}`, ev, true);
+        }
+        thoughtLog.addEntry({
+          badge: 'RULE',
+          text: `Reflex ${ev.type.replace('creature_', '')}${ev.severity ? ` (${ev.severity})` : ''}${ev.energyJ ? ` ${ev.energyJ}J` : ''}`,
+          detail: ev,
+        });
+      },
+    });
+  }
+  reactionsController = buildReactionsForWorld();
+
+  mouseHandSource.onFrame((f) => { latestRawHandFrame = f; });
+  replayHandSource.onFrame((f) => { latestRawHandFrame = f; });
+  webcamHandSource.onFrame((f) => { latestRawHandFrame = f; });
+
+  function getHandCameraDescriptor() {
+    const cam = camRig.camera;
+    const fwd = new THREE.Vector3();
+    cam.getWorldDirection(fwd);
+    const tgt = camRig.controls?.target || controller.getTelemetry().position;
+    const focusDist = cam.position.distanceTo(new THREE.Vector3(tgt.x, tgt.y ?? 2, tgt.z));
+    return {
+      position: { x: cam.position.x, y: cam.position.y, z: cam.position.z },
+      forward: { x: fwd.x, y: fwd.y, z: fwd.z },
+      fovDeg: cam.fov || 46,
+      aspect: cam.aspect || 16 / 9,
+      focusDist: Math.max(4, Math.min(90, focusDist)),
+    };
+  }
+
+  function updateHandUiSync() {
+    if (handsModeSelect) handsModeSelect.value = handSourceMode;
+    if (handsSourceSelect) handsSourceSelect.value = handSourceMode;
+    if (handsDepthSelect) handsDepthSelect.value = handsController.getDepthMode();
+    if (handsScaleSlider) handsScaleSlider.value = String(handsController.getHandScale());
+    if (handsScaleValEl) handsScaleValEl.textContent = String(handsController.getHandScale());
+    if (handsSnapCb) handsSnapCb.checked = handsController.getSnapAssist();
+    if (handsMirrorCb) handsMirrorCb.checked = handsController.getSelfieMirror();
+    if (handsPreviewCb) handsPreviewCb.checked = showCameraPreview;
+
+    if (handCamCardEl) {
+      handCamCardEl.hidden = !(handSourceMode === 'webcam' && showCameraPreview);
+    }
+    if (camRig.controls) {
+      // Prevent orbit drag from fighting Mouse hand pinch/fist dragging
+      camRig.controls.enabled = handSourceMode !== 'mouse';
+    }
+  }
+
+  async function setHandSourceMode(nextMode) {
+    const valid = ['off', 'mouse', 'webcam', 'replay'].includes(nextMode) ? nextMode : 'off';
+    if (valid === handSourceMode) {
+      updateHandUiSync();
+      return handSourceMode;
+    }
+    mouseHandSource.stop();
+    replayHandSource.stop();
+    webcamHandSource.stop();
+    handsController.clearAll(Date.now());
+    handView.update([], handsController.getHandScale());
+    latestRawHandFrame = null;
+    lastHandStepResult = { hands: [], speedCapMps: handsController.getSpeedCapMps(), throwCapMps: 40 };
+
+    handSourceMode = valid;
+    handsController.setSourceUsesRawCamera(valid === 'webcam');
+
+    if (valid === 'mouse') {
+      mouseHandSource.start();
+      if (debugHandsNoteEl) {
+        debugHandsNoteEl.textContent = 'Mouse hand: move=aim, Left=pinch, Right=fist, Wheel=depth, Shift=spread.';
+      }
+    } else if (valid === 'replay') {
+      replayHandSource.start();
+      if (debugHandsNoteEl) {
+        debugHandsNoteEl.textContent = 'Replay clip: reach -> open -> pinch -> lift -> throw -> push -> point.';
+      }
+    } else if (valid === 'webcam') {
+      if (debugHandsNoteEl) {
+        debugHandsNoteEl.textContent = 'Webcam local-only; single cam gives x/y/pose accurate, depth rough.';
+      }
+      const ok = await webcamHandSource.start();
+      if (!ok) {
+        thoughtLog.addEntry({
+          badge: 'RULE',
+          text: webcamHandStats.error || 'Webcam unavailable; use Mouse or Replay hand mode.',
+        });
+      }
+    } else if (debugHandsNoteEl) {
+      debugHandsNoteEl.textContent = 'Hands disabled.';
+    }
+    updateHandUiSync();
+    return handSourceMode;
+  }
+
+  function stepHands(dt) {
+    if (handSourceMode === 'off') {
+      if (debugHandsGestureEl) debugHandsGestureEl.textContent = 'off';
+      if (debugHandsPerfEl) {
+        debugHandsPerfEl.textContent = `Hands off · speedCap=${handsController.getSpeedCapMps().toFixed(1)}m/s · throwCap=40m/s`;
+      }
+      return;
+    }
+    const nowMs = Date.now();
+    if (handSourceMode === 'replay') {
+      latestRawHandFrame = replayHandSource.step(dt);
+    } else if (handSourceMode === 'mouse') {
+      latestRawHandFrame = mouseHandSource.step(dt, nowMs);
+    }
+    if (latestRawHandFrame) {
+      lastHandStepResult = handsController.stepFrame(latestRawHandFrame, getHandCameraDescriptor(), dt);
+      handView.update(lastHandStepResult.hands, handsController.getHandScale());
+    }
+    const h0 = lastHandStepResult.hands[0];
+    if (debugHandsGestureEl) {
+      debugHandsGestureEl.textContent = h0
+        ? `${h0.handedness}:${h0.gesture}${h0.heldBodyId ? ` (${h0.heldBodyId})` : ''}`
+        : `${handSourceMode}:searching`;
+    }
+    if (debugHandsPerfEl) {
+      const cal = handsController.getCalibrationState();
+      const detStr = handSourceMode === 'webcam'
+        ? `det=${webcamHandStats.avgDetectMs.toFixed(1)}ms(${webcamHandStats.delegate})`
+        : handSourceMode;
+      const depthStr = handsController.getDepthMode() === 'size'
+        ? `size${cal.active ? '(cal...)' : '(rough!)'}`
+        : handsController.getDepthMode();
+      debugHandsPerfEl.textContent =
+        `${detStr} · depth=${depthStr} · cap=${lastHandStepResult.speedCapMps.toFixed(1)}m/s · held=${h0?.heldBodyId || 'none'}`;
+    }
+  }
+
+  // MouseSource pointer listeners on WebGL canvas
+  const onHandPointerMove = (e) => {
+    if (handSourceMode !== 'mouse') return;
+    const rect = renderer.domElement.getBoundingClientRect();
+    const nx = (e.clientX - rect.left) / Math.max(1, rect.width);
+    const ny = (e.clientY - rect.top) / Math.max(1, rect.height);
+    mouseHandSource.setPointer({
+      x: nx,
+      y: ny,
+      shiftKey: e.shiftKey,
+    }, Date.now());
+  };
+  const onHandPointerDown = (e) => {
+    if (handSourceMode !== 'mouse') return;
+    if (e.button === 0) mouseHandSource.setPointer({ leftButton: true, shiftKey: e.shiftKey }, Date.now());
+    if (e.button === 2) mouseHandSource.setPointer({ rightButton: true, shiftKey: e.shiftKey }, Date.now());
+  };
+  const onHandPointerUp = (e) => {
+    if (handSourceMode !== 'mouse') return;
+    if (e.button === 0) mouseHandSource.setPointer({ leftButton: false, shiftKey: e.shiftKey }, Date.now());
+    if (e.button === 2) mouseHandSource.setPointer({ rightButton: false, shiftKey: e.shiftKey }, Date.now());
+  };
+  const onHandWheel = (e) => {
+    if (handSourceMode !== 'mouse') return;
+    e.preventDefault();
+    mouseHandSource.setPointer({ wheelDeltaY: e.deltaY }, Date.now());
+  };
+  const onHandContextMenu = (e) => {
+    if (handSourceMode === 'mouse') e.preventDefault();
+  };
+  renderer.domElement.addEventListener('pointermove', onHandPointerMove);
+  renderer.domElement.addEventListener('pointerdown', onHandPointerDown);
+  window.addEventListener('pointerup', onHandPointerUp);
+  renderer.domElement.addEventListener('wheel', onHandWheel, { passive: false });
+  renderer.domElement.addEventListener('contextmenu', onHandContextMenu);
+
+  // Director wiring (replaces direct cortex route when enabled)
+  director = createDirector({
+    spawner: objectSpawner,
+    cortex: {
+      submitPreparedUtterance: (...args) => cortex.submitPreparedUtterance(...args),
+      submitUtterance: (...args) => cortex.submitUtterance(...args),
+    },
+    getWorldSummary: buildDirectorWorldSummary,
+    getProviderMode: () => cortex?.getProviderMode?.() || 'mock',
+    fetchRemoteDirector: async ({ transcript, worldSummary, recentUtterances }) => {
+      const resp = await fetch('/api/director', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ transcript, worldSummary, recentUtterances }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(data?.error || `HTTP ${resp.status}`);
+      }
+      return data;
+    },
+    onLog: (entry) => {
+      thoughtLog.addEntry(entry);
+      thoughtLog.updateInspector();
+    },
+  });
+
+  speechController = createSpeechController({
+    language: 'en-US',
+    continuous: false,
+    onStateChange: (nextState, info) => {
+      thoughtLog.setSpeechState(nextState, info);
+    },
+    onInterim: (txt) => {
+      thoughtLog.setInterimText(txt);
+    },
+    onFinal: ({ transcript, confidence, path }) => {
+      thoughtLog.setInterimText('');
+      if (director) {
+        void director.processUtterance(transcript, {
+          overseerPos: getOverseerPos(),
+          confidence,
+          source: path || 'speech',
+        });
+      }
+    },
+    onError: (msg, code) => {
+      thoughtLog.addEntry({
+        badge: 'RULE',
+        text: `Speech (${code || 'error'}): ${msg}`,
+      });
+    },
+    onNotice: (msg) => {
+      thoughtLog.showCloudNotice(msg);
+      thoughtLog.addEntry({ badge: 'RULE', text: msg });
+    },
+  });
+
+  function syncPersonalitySliders() {
+    if (!cortex) return;
+    const p = cortex.getPersonality();
+    if (persObedSlider) persObedSlider.value = String(p.obedience);
+    if (persObedValEl) persObedValEl.textContent = p.obedience.toFixed(2);
+    if (persCurSlider) persCurSlider.value = String(p.curiosity);
+    if (persCurValEl) persCurValEl.textContent = p.curiosity.toFixed(2);
+    if (persFearSlider) persFearSlider.value = String(p.fearfulness);
+    if (persFearValEl) persFearValEl.textContent = p.fearfulness.toFixed(2);
+  }
+  syncPersonalitySliders();
 
   let creatureVisible = true;
   let creaturePaused = false;
@@ -574,6 +1150,7 @@ async function init() {
       physicsPerfEl: debugPhysicsPerfEl,
     },
   });
+  debugOverlayRef = debugOverlay;
 
   camRig.setFollowTarget(() => controller.getTelemetry());
 
@@ -587,6 +1164,7 @@ async function init() {
 
   async function rebuildCreatureForTerrain() {
     creatureSpawn = findGentlestSpawn(terrain, placement);
+    objectSpawner?.reset();
     clearAllDynamicVisuals();
     await physicsWorld.init({
       seed: currentSeed,
@@ -595,6 +1173,12 @@ async function init() {
       objects: placement.objects,
       creatureSpawn,
     });
+    terrainEdits.setWorldRefs({
+      heightAccess: terrain.heightAccess,
+      navigation: placement.navigation,
+      physicsWorld,
+    });
+    objectEffects?.clearSoilMounds?.();
     placement.navigation.clearDynamicObstacles();
     latestPhysicsSnapshot = physicsWorld.debugSnapshot(creatureSpawn);
 
@@ -644,18 +1228,8 @@ async function init() {
     }
 
     const prevMode = cortex ? cortex.getProviderMode() : 'mock';
-    skillExecutor = createSkillExecutor({
-      controller,
-      terrain,
-      placement,
-      summits: goalPlanner.summits,
-      seed: currentSeed,
-      visitTracker: goalPlanner.visitTracker,
-      onEvent: (ev) => {
-        if (cortex) cortex.handleExecutorEvent(ev);
-        thoughtLog.updateInspector();
-      },
-    });
+    skillExecutor = buildSkillExecutorForWorld();
+    reactionsController = buildReactionsForWorld();
     cortex = createCortex({
       seed: currentSeed,
       controller,
@@ -665,6 +1239,7 @@ async function init() {
       physics: physicsWorld,
       summits: goalPlanner.summits,
       providerMode: prevMode,
+      getHandPerception: () => (handsController ? handsController.getPerceptionSummary() : null),
       onLog: (entry) => {
         thoughtLog.addEntry(entry);
         thoughtLog.updateInspector();
@@ -673,6 +1248,7 @@ async function init() {
     if (roamingMode === 'cortex') {
       void cortex.requestTrigger('startup', getOverseerPos());
     }
+    syncPersonalitySliders();
 
     debugOverlay.rebuildData();
     if (camRig.getMode() === 'follow') {
@@ -685,6 +1261,10 @@ async function init() {
     commandOverride = null;
     const x = custom?.x ?? creatureSpawn.x;
     const z = custom?.z ?? creatureSpawn.z;
+    skillExecutor.reset();
+    reactionsController?.reset();
+    terrainEdits.clearAll();
+    objectSpawner?.reset();
     clearAllDynamicVisuals();
     physicsWorld.reset({ x, z });
     placement.navigation.clearDynamicObstacles();
@@ -696,7 +1276,6 @@ async function init() {
       ? Math.atan2(-(t0.z - z), t0.x - x)
       : initialHeading;
     const heading = custom?.heading ?? defaultH;
-    skillExecutor.reset();
     cortex.reset();
     controller.reset({ x, z, heading, speed: custom?.speed ?? 0 });
     physicsWorld.syncCreatureTransform(x, controller.getTelemetry().groundY, z);
@@ -718,7 +1297,27 @@ async function init() {
 
   function stepPhysicsAndSync(dt) {
     const ct = controller.getTelemetry();
+    if ((ct.speed ?? 0) < 1e-4 && !reactionsController?.isLocked?.()) {
+      physicsWorld.syncCreatureTransform(ct.position.x, ct.groundY, ct.position.z);
+    }
     const pRes = physicsWorld.step(dt);
+    terrainEdits.flushPendingPhysicsRebuild();
+    const impacts = physicsWorld.consumeImpactEvents();
+    for (const imp of impacts) {
+      if (imp.energyJ > 20000) {
+        terrainEdits.addImpactCrater({
+          x: imp.x,
+          z: imp.z,
+          energyKJ: imp.energyJ / 1000,
+          forceRebuild: true,
+        });
+        objectEffects.triggerDustBurst({ x: imp.x, y: imp.y, z: imp.z }, imp.energyJ);
+      } else if (imp.energyJ >= 450) {
+        objectEffects.triggerDustBurst({ x: imp.x, y: imp.y, z: imp.z }, imp.energyJ);
+      }
+    }
+    objectSpawner.step(dt);
+    objectEffects.update(dt);
     if (pRes.sleepingObstaclesChanged) {
       placement.navigation.setDynamicObstacles(pRes.sleepingObstacles);
       if (
@@ -830,19 +1429,24 @@ async function init() {
       if (commandOverride) controller.setCommand(commandOverride);
     },
     stepCreature: (dt = 1 / 60) => {
-      if (commandOverride) {
-        controller.setCommand(commandOverride);
-      } else if (roamingMode === 'cortex' || !skillExecutor.isIdle() || cortex.isAttentionCueVisible()) {
-        cortex.step(dt, getOverseerPos(), { allowHeartbeat: roamingMode === 'cortex' });
-        skillExecutor.step(dt);
-      } else {
-        neuralWalker.applyStep(dt, {
-          mode: roamingMode === 'off' ? 'off' : roamingMode,
-          neuralOutput: brainLatestOutput,
-          lesionedForward: Boolean(brainSnapshot?.lesionedGroups?.includes('forward')),
-        });
+      reactionsController?.step(dt);
+      const reactionLocked = reactionsController?.isLocked?.() || false;
+      if (!reactionLocked) {
+        if (commandOverride) {
+          controller.setCommand(commandOverride);
+        } else if (roamingMode === 'cortex' || !skillExecutor.isIdle() || cortex.isAttentionCueVisible()) {
+          cortex.step(dt, getOverseerPos(), { allowHeartbeat: roamingMode === 'cortex' });
+          skillExecutor.step(dt);
+        } else {
+          neuralWalker.applyStep(dt, {
+            mode: roamingMode === 'off' ? 'off' : roamingMode,
+            neuralOutput: brainLatestOutput,
+            lesionedForward: Boolean(brainSnapshot?.lesionedGroups?.includes('forward')),
+          });
+        }
       }
       controller.step(dt);
+      skillExecutor.syncCarriedBody(dt);
       stepPhysicsAndSync(dt);
       creatureView.sync();
       syncExposedCreatures();
@@ -884,6 +1488,7 @@ async function init() {
       getNearestThreat: () => latestPhysicsSnapshot?.nearestThreat || null,
       getColliderMismatchReport: () => physicsWorld.getColliderMismatchReport(),
       reset: () => {
+        objectSpawner.reset();
         clearAllDynamicVisuals();
         const ct = controller.getTelemetry();
         physicsWorld.reset({ x: ct.position.x, z: ct.position.z });
@@ -892,6 +1497,29 @@ async function init() {
       },
       getDebugFlags: () => debugOverlay.getPhysicsDebugFlags(),
       setDebugFlags: (f) => debugOverlay.setPhysicsDebugFlags(f),
+    },
+    objects: {
+      spawnFromSpec: (spec, opts = {}) => {
+        const res = objectSpawner.spawnFromSpec(spec, opts);
+        updateLastSpecDebugPanel();
+        return res;
+      },
+      spawnFromText: async (text, opts = {}) => {
+        const useGemini = opts.useGemini !== undefined
+          ? opts.useGemini
+          : (cortex?.getProviderMode?.() === 'gemini');
+        const res = await objectSpawner.spawnFromText(text, { ...opts, useGemini });
+        updateLastSpecDebugPanel();
+        return res;
+      },
+      despawn: (id) => objectSpawner.despawn(id),
+      getActiveIds: () => objectSpawner.getActiveIds(),
+      getPendingIds: () => objectSpawner.getPendingIds(),
+      getRecord: (id) => objectSpawner.getRecord(id),
+      getLastSpec: () => objectSpawner.getLastSpecRecord(),
+      getActiveLightCount: () => objectMeshFactory.getActiveLightCount(),
+      getArchetypes: () => objectSpawner.getArchetypes(),
+      clear: () => window.__ISLAND_STATE__.physics.reset(),
     },
     brain: {
       getMode: () => roamingMode,
@@ -951,7 +1579,199 @@ async function init() {
       startSkill: (name, args) => skillExecutor.startSkill(name, args, { overseerPos: getOverseerPos() }),
       getLogEntries: () => thoughtLog.getEntries(),
     },
+    director: {
+      processUtterance: (text, opts = {}) => director.processUtterance(text, { overseerPos: getOverseerPos(), ...opts }),
+      injectTranscript: (text, opts = {}) =>
+        director.processUtterance(text, { overseerPos: getOverseerPos(), source: 'injected', ...opts }),
+      isEnabled: () => director.isEnabled(),
+      setEnabled: (flag) => {
+        const res = director.setEnabled(flag);
+        thoughtLog.setDirectorEnabled(res);
+        return res;
+      },
+      getCounters: () => director.getCounters(),
+      getLastUtterances: () => director.getLastUtterances(),
+      getLastRecord: () => director.getLastRecord(),
+      getSpeechStatus: () => ({
+        state: speechController.getState(),
+        path: speechController.getPathKind(),
+        language: speechController.getLanguage(),
+        continuous: speechController.isContinuous(),
+        lastError: speechController.getLastError(),
+      }),
+      setPersonality: (partial) => {
+        const res = cortex.setPersonality(partial);
+        syncPersonalitySliders();
+        return res;
+      },
+      resetPersonality: () => {
+        const res = cortex.resetPersonality();
+        syncPersonalitySliders();
+        return res;
+      },
+    },
+    hands: {
+      setSource: (m) => setHandSourceMode(m),
+      getSource: () => handSourceMode,
+      setDepthMode: (m) => {
+        const res = handsController.setDepthMode(m);
+        updateHandUiSync();
+        return res;
+      },
+      getDepthMode: () => handsController.getDepthMode(),
+      setHandScale: (s) => {
+        const res = handsController.setHandScale(s);
+        updateHandUiSync();
+        return res;
+      },
+      getHandScale: () => handsController.getHandScale(),
+      setSnapAssist: (flag) => {
+        const res = handsController.setSnapAssist(flag);
+        updateHandUiSync();
+        return res;
+      },
+      setSelfieMirror: (flag) => {
+        const res = handsController.setSelfieMirror(flag);
+        webcamHandSource.setSelfieMirror(res);
+        updateHandUiSync();
+        return res;
+      },
+      startCalibration: () => {
+        handsController.startCalibration(Date.now());
+        return handsController.getCalibrationState();
+      },
+      setMousePointer: (opts) => mouseHandSource.setPointer(opts, Date.now()),
+      setReplayFrame: (idx) => {
+        const f = replayHandSource.setFrameIndex(idx);
+        if (f) {
+          latestRawHandFrame = f;
+          lastHandStepResult = handsController.stepFrame(f, getHandCameraDescriptor(), 1 / 30);
+          handView.update(lastHandStepResult.hands, handsController.getHandScale());
+        }
+        return lastHandStepResult;
+      },
+      getTelemetry: () => ({
+        source: handSourceMode,
+        depthMode: handsController.getDepthMode(),
+        handScale: handsController.getHandScale(),
+        snapAssist: handsController.getSnapAssist(),
+        selfieMirror: handsController.getSelfieMirror(),
+        webcamStats: webcamHandStats,
+        calibration: handsController.getCalibrationState(),
+        hands: lastHandStepResult.hands.map((h) => ({
+          handedness: h.handedness,
+          gesture: h.gesture,
+          heldBodyId: h.heldBodyId,
+          palmWorld: h.palmWorld,
+          pinchWorld: h.pinchWorld,
+          shadowRing: h.shadowRing,
+          snappedTargetId: h.snappedTargetId,
+        })),
+        speedCapMps: handsController.getSpeedCapMps(),
+        throwCapMps: handsController.getThrowCapMps(),
+      }),
+    },
+    terrainEdits: {
+      addDig: (opts) => terrainEdits.addDig(opts),
+      addImpactCrater: (opts) => terrainEdits.addImpactCrater(opts),
+      addHandPoke: (opts) => terrainEdits.addHandPoke(opts),
+      clearAll: () => terrainEdits.clearAll(),
+      getEdits: () => terrainEdits.getEdits(),
+      getStats: () => terrainEdits.getStats(),
+      sampleRawHeight: (x, z) => terrain.heightAccess.sampleRawHeight(x, z),
+      sampleEffectiveHeight: (x, z) => terrain.heightAccess.getHeight(x, z),
+    },
+    interactions: {
+      getCarriedObject: () => skillExecutor.getCarriedObject(),
+      getPostureState: () => skillExecutor.getPostureState(),
+      getActiveSkill: () => skillExecutor.getActiveSkill(),
+      getLastOutcomes: () => skillExecutor.getLastOutcomes(),
+      getActiveReaction: () => reactionsController?.getActiveReaction?.() || null,
+      getReactionStats: () => reactionsController?.getStats?.() || null,
+      listDynamicObjects: () => skillExecutor.listDynamicObjects(),
+    },
   };
+
+  if (handsModeSelect) {
+    handsModeSelect.addEventListener('change', () => void setHandSourceMode(handsModeSelect.value));
+  }
+  if (handsSourceSelect) {
+    handsSourceSelect.addEventListener('change', () => void setHandSourceMode(handsSourceSelect.value));
+  }
+  if (handsDepthSelect) {
+    handsDepthSelect.addEventListener('change', () => {
+      handsController.setDepthMode(handsDepthSelect.value);
+      updateHandUiSync();
+    });
+  }
+  if (handsCalibBtn) {
+    handsCalibBtn.addEventListener('click', () => {
+      handsController.startCalibration(Date.now());
+      thoughtLog.addEntry({ badge: 'RULE', text: 'Hand size calibration started (hold hand steady for 3s).' });
+    });
+  }
+  if (handsScaleSlider) {
+    handsScaleSlider.addEventListener('input', () => {
+      handsController.setHandScale(Number(handsScaleSlider.value));
+      updateHandUiSync();
+    });
+  }
+  if (handsSnapCb) {
+    handsSnapCb.addEventListener('change', () => {
+      handsController.setSnapAssist(handsSnapCb.checked);
+    });
+  }
+  if (handsMirrorCb) {
+    handsMirrorCb.addEventListener('change', () => {
+      handsController.setSelfieMirror(handsMirrorCb.checked);
+      webcamHandSource.setSelfieMirror(handsMirrorCb.checked);
+    });
+  }
+  if (handsPreviewCb) {
+    handsPreviewCb.addEventListener('change', () => {
+      showCameraPreview = handsPreviewCb.checked;
+      webcamHandSource.setShowPreview(showCameraPreview);
+      updateHandUiSync();
+    });
+  }
+  if (handCamHideBtn) {
+    handCamHideBtn.addEventListener('click', () => {
+      showCameraPreview = false;
+      webcamHandSource.setShowPreview(false);
+      updateHandUiSync();
+    });
+  }
+  if (handCamOffBtn) {
+    handCamOffBtn.addEventListener('click', () => {
+      void setHandSourceMode('off');
+    });
+  }
+  updateHandUiSync();
+
+  if (persObedSlider) {
+    persObedSlider.addEventListener('input', () => {
+      cortex.setPersonality({ obedience: Number(persObedSlider.value) });
+      syncPersonalitySliders();
+    });
+  }
+  if (persCurSlider) {
+    persCurSlider.addEventListener('input', () => {
+      cortex.setPersonality({ curiosity: Number(persCurSlider.value) });
+      syncPersonalitySliders();
+    });
+  }
+  if (persFearSlider) {
+    persFearSlider.addEventListener('input', () => {
+      cortex.setPersonality({ fearfulness: Number(persFearSlider.value) });
+      syncPersonalitySliders();
+    });
+  }
+  if (persResetBtn) {
+    persResetBtn.addEventListener('click', () => {
+      cortex.resetPersonality();
+      syncPersonalitySliders();
+    });
+  }
 
   if (cameraModeBtn) {
     cameraModeBtn.addEventListener('click', () => {
@@ -961,13 +1781,26 @@ async function init() {
   }
 
   function onKeyDown(e) {
-    if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
+    if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT')) return;
     if (e.key === 'f' || e.key === 'F') {
       camRig.cycleMode();
       updateCameraModeButton();
+    } else if ((e.key === 'v' || e.key === 'V') && !e.repeat) {
+      if (speechController.isContinuous()) {
+        speechController.toggleContinuousListening();
+      } else {
+        speechController.startPushToTalk();
+      }
+    }
+  }
+  function onKeyUp(e) {
+    if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT')) return;
+    if ((e.key === 'v' || e.key === 'V') && !speechController.isContinuous()) {
+      speechController.stopPushToTalk();
     }
   }
   window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('keyup', onKeyUp);
 
   if (creatureToggleBtn) {
     creatureToggleBtn.addEventListener('click', () => {
@@ -1091,6 +1924,26 @@ async function init() {
     });
   }
 
+  if (objShakeCb) {
+    objShakeCb.addEventListener('change', () => {
+      objectEffects.setCameraShakeEnabled(objShakeCb.checked);
+    });
+  }
+  if (objAudioCb) {
+    objAudioCb.addEventListener('change', () => {
+      objectEffects.setAudioEnabled(objAudioCb.checked);
+    });
+  }
+  if (objSpawnForm && objSpawnInput) {
+    objSpawnForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const text = objSpawnInput.value.trim();
+      if (!text) return;
+      objSpawnInput.value = '';
+      await window.__ISLAND_STATE__.objects.spawnFromText(text);
+    });
+  }
+
   let debugEnabled = false;
   debugBtn.addEventListener('click', () => {
     debugEnabled = !debugEnabled;
@@ -1162,64 +2015,74 @@ async function init() {
     const elapsed = clock.elapsedTime;
 
     if (!creaturePaused) {
-      if (commandOverride) {
-        controller.setCommand(commandOverride);
-      } else if (roamingMode === 'cortex' || !skillExecutor.isIdle() || cortex.isAttentionCueVisible()) {
-        cortex.step(dt, getOverseerPos(), { allowHeartbeat: roamingMode === 'cortex' });
-        skillExecutor.step(dt);
-      } else {
-        const walkerOut = neuralWalker.applyStep(dt, {
-          mode: roamingMode === 'off' ? 'off' : roamingMode,
-          neuralOutput: brainLatestOutput,
-          lesionedForward: Boolean(brainSnapshot?.lesionedGroups?.includes('forward')),
-        });
-        if (brainReady && !brainStepping && (roamingMode === 'neural' || debugEnabled)) {
-          brainStepping = true;
-          const stepSensors = walkerOut.sensors;
-          const wantRaster = debugEnabled ? 0 : null;
-          brainClient
-            .stepFrame(dt * 1000, [stepSensors], wantRaster, 5000)
-            .then(({ snapshot, raster }) => {
-              brainSnapshot = snapshot;
-              const c0 = snapshot.creatures?.[0];
-              if (c0) {
-                brainLatestOutput = {
-                  speed: c0.speed,
-                  turnRate: c0.turnRate,
-                  stop: c0.stop,
-                  rates: { ...c0.rates },
-                };
-              }
-              if (debugEnabled || raster) {
-                updateBrainHud(snapshot, raster);
-              }
-            })
-            .catch(() => {})
-            .finally(() => {
-              brainStepping = false;
-            });
-        }
-        if (roamingMode === 'neural' && brainReady) {
-          neuralLogTimer += dt;
-          if (neuralLogTimer >= 8.0) {
-            neuralLogTimer = 0;
-            const r = brainLatestOutput.rates;
-            thoughtLog.addEntry({
-              badge: 'NEURAL',
-              text: `${brainSnapshot?.source === 'banc-reduced' ? 'BANC' : 'SYNTHETIC'} fwd=${r.forward.toFixed(0)}Hz L=${r.turnL.toFixed(0)}Hz R=${r.turnR.toFixed(0)}Hz stop=${r.stop.toFixed(0)}Hz -> v=${brainLatestOutput.speed.toFixed(2)}m/s w=${brainLatestOutput.turnRate >= 0 ? '+' : ''}${brainLatestOutput.turnRate.toFixed(2)}`,
-            });
+      reactionsController?.step(dt);
+      const reactionLocked = reactionsController?.isLocked?.() || false;
+      if (!reactionLocked) {
+        if (commandOverride) {
+          controller.setCommand(commandOverride);
+        } else if (roamingMode === 'cortex' || !skillExecutor.isIdle() || cortex.isAttentionCueVisible()) {
+          cortex.step(dt, getOverseerPos(), { allowHeartbeat: roamingMode === 'cortex' });
+          skillExecutor.step(dt);
+        } else {
+          const walkerOut = neuralWalker.applyStep(dt, {
+            mode: roamingMode === 'off' ? 'off' : roamingMode,
+            neuralOutput: brainLatestOutput,
+            lesionedForward: Boolean(brainSnapshot?.lesionedGroups?.includes('forward')),
+          });
+          if (brainReady && !brainStepping && (roamingMode === 'neural' || debugEnabled)) {
+            brainStepping = true;
+            const stepSensors = walkerOut.sensors;
+            const wantRaster = debugEnabled ? 0 : null;
+            brainClient
+              .stepFrame(dt * 1000, [stepSensors], wantRaster, 5000)
+              .then(({ snapshot, raster }) => {
+                brainSnapshot = snapshot;
+                const c0 = snapshot.creatures?.[0];
+                if (c0) {
+                  brainLatestOutput = {
+                    speed: c0.speed,
+                    turnRate: c0.turnRate,
+                    stop: c0.stop,
+                    rates: { ...c0.rates },
+                  };
+                }
+                if (debugEnabled || raster) {
+                  updateBrainHud(snapshot, raster);
+                }
+              })
+              .catch(() => {})
+              .finally(() => {
+                brainStepping = false;
+              });
+          }
+          if (roamingMode === 'neural' && brainReady) {
+            neuralLogTimer += dt;
+            if (neuralLogTimer >= 8.0) {
+              neuralLogTimer = 0;
+              const r = brainLatestOutput.rates;
+              thoughtLog.addEntry({
+                badge: 'NEURAL',
+                text: `${brainSnapshot?.source === 'banc-reduced' ? 'BANC' : 'SYNTHETIC'} fwd=${r.forward.toFixed(0)}Hz L=${r.turnL.toFixed(0)}Hz R=${r.turnR.toFixed(0)}Hz stop=${r.stop.toFixed(0)}Hz -> v=${brainLatestOutput.speed.toFixed(2)}m/s w=${brainLatestOutput.turnRate >= 0 ? '+' : ''}${brainLatestOutput.turnRate.toFixed(2)}`,
+              });
+            }
           }
         }
       }
       controller.step(dt);
+      skillExecutor.syncCarriedBody(dt);
+      stepHands(dt);
       stepPhysicsAndSync(dt);
       creatureView.sync();
       syncExposedCreatures();
+    } else {
+      stepHands(dt);
     }
 
     camRig.update();
     water.update(elapsed);
     lighting.update(elapsed);
+    objectMeshFactory.updateLights(elapsed);
+    debugOverlay.refreshVisuals();
     renderer.render(scene, camRig.camera);
 
     const activeSk = skillExecutor.getActiveSkill();
@@ -1299,7 +2162,19 @@ async function init() {
     window.clearTimeout(pollTimerId);
     window.removeEventListener('resize', onResize);
     window.removeEventListener('keydown', onKeyDown);
+    window.removeEventListener('keyup', onKeyUp);
+    window.removeEventListener('pointerup', onHandPointerUp);
+    renderer.domElement.removeEventListener('pointermove', onHandPointerMove);
+    renderer.domElement.removeEventListener('pointerdown', onHandPointerDown);
+    renderer.domElement.removeEventListener('wheel', onHandWheel);
+    renderer.domElement.removeEventListener('contextmenu', onHandContextMenu);
+    webcamHandSource.dispose();
+    handView.dispose();
+    speechController.dispose();
     brainClient.dispose();
+    objectSpawner.reset();
+    objectEffects.dispose();
+    objectMeshFactory.disposeAllLights();
     clearAllDynamicVisuals();
     physicsWorld.dispose();
     thoughtLog.dispose();

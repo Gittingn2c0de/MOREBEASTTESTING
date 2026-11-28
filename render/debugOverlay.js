@@ -8,40 +8,43 @@ import {
   CELL_WATER,
 } from '../core/navigation.js';
 
+function writeWalkabilityPixel(rgba, i, cellType) {
+  const p = i * 4;
+  if (cellType === CELL_WALKABLE) {
+    rgba[p] = 44;
+    rgba[p + 1] = 192;
+    rgba[p + 2] = 92;
+    rgba[p + 3] = 180;
+  } else if (cellType === CELL_SCRAMBLE) {
+    rgba[p] = 234;
+    rgba[p + 1] = 179;
+    rgba[p + 2] = 24;
+    rgba[p + 3] = 198;
+  } else if (cellType === CELL_WATER) {
+    rgba[p] = 42;
+    rgba[p + 1] = 124;
+    rgba[p + 2] = 235;
+    rgba[p + 3] = 190;
+  } else if (cellType === CELL_TOO_STEEP) {
+    rgba[p] = 224;
+    rgba[p + 1] = 56;
+    rgba[p + 2] = 56;
+    rgba[p + 3] = 200;
+  } else {
+    // CELL_OBSTACLE
+    rgba[p] = 244;
+    rgba[p + 1] = 148;
+    rgba[p + 2] = 34;
+    rgba[p + 3] = 222;
+  }
+}
+
 export function createWalkabilityTexture(navigation) {
   const { cols, rows, grid } = navigation;
   const rgba = new Uint8Array(cols * rows * 4);
 
   for (let i = 0; i < grid.length; i++) {
-    const cellType = grid[i];
-    const p = i * 4;
-    if (cellType === CELL_WALKABLE) {
-      rgba[p] = 44;
-      rgba[p + 1] = 192;
-      rgba[p + 2] = 92;
-      rgba[p + 3] = 180;
-    } else if (cellType === CELL_SCRAMBLE) {
-      rgba[p] = 234;
-      rgba[p + 1] = 179;
-      rgba[p + 2] = 24;
-      rgba[p + 3] = 198;
-    } else if (cellType === CELL_WATER) {
-      rgba[p] = 42;
-      rgba[p + 1] = 124;
-      rgba[p + 2] = 235;
-      rgba[p + 3] = 190;
-    } else if (cellType === CELL_TOO_STEEP) {
-      rgba[p] = 224;
-      rgba[p + 1] = 56;
-      rgba[p + 2] = 56;
-      rgba[p + 3] = 200;
-    } else {
-      // CELL_OBSTACLE
-      rgba[p] = 244;
-      rgba[p + 1] = 148;
-      rgba[p + 2] = 34;
-      rgba[p + 3] = 222;
-    }
+    writeWalkabilityPixel(rgba, i, grid[i]);
   }
 
   const texture = new THREE.DataTexture(rgba, cols, rows, THREE.RGBAFormat);
@@ -899,7 +902,7 @@ export function createDebugOverlay({
     terrainMesh.setHeatmapOverlay(heatmapEnabled, heatmapTex, terrain.worldSize);
   }
 
-  function tickPerf() {
+  function refreshVisuals() {
     if (enabled) {
       refreshCreatureExploreVisuals();
       refreshPhysicsVisuals();
@@ -908,7 +911,9 @@ export function createDebugOverlay({
     if (heatmapEnabled && goalPlanner?.visitTracker) {
       updateHeatmapTexture(goalPlanner.visitTracker);
     }
+  }
 
+  function tickPerf() {
     const now = performance.now();
     const dt = now - lastPerfTs;
     lastPerfTs = now;
@@ -942,6 +947,32 @@ export function createDebugOverlay({
     setHeatmapEnabled,
     updateHeatmapTexture,
     rebuildData,
+    updateWalkabilityRegion: (bounds = null) => {
+      if (!walkabilityTex) return;
+      const { placement } = getContextData();
+      const navigation = placement?.navigation;
+      if (!navigation) return;
+      const { cols, rows, grid, cellSize, worldSize } = navigation;
+      const halfWorld = worldSize * 0.5;
+      const rgba = walkabilityTex.image.data;
+      const minIx = bounds ? Math.max(0, Math.floor((bounds.minX + halfWorld) / cellSize) - 1) : 0;
+      const maxIx = bounds ? Math.min(cols - 1, Math.ceil((bounds.maxX + halfWorld) / cellSize) + 1) : cols - 1;
+      const minIz = bounds ? Math.max(0, Math.floor((bounds.minZ + halfWorld) / cellSize) - 1) : 0;
+      const maxIz = bounds ? Math.min(rows - 1, Math.ceil((bounds.maxZ + halfWorld) / cellSize) + 1) : rows - 1;
+      for (let iz = minIz; iz <= maxIz; iz++) {
+        for (let ix = minIx; ix <= maxIx; ix++) {
+          const idx = iz * cols + ix;
+          writeWalkabilityPixel(rgba, idx, grid[idx]);
+        }
+      }
+      walkabilityTex.needsUpdate = true;
+      lastPatchCenter = { x: Infinity, z: Infinity };
+      if (enabled) {
+        refreshPhysicsVisuals();
+        updateHudText();
+      }
+    },
+    refreshVisuals,
     tickPerf,
     setPhysicsDebugFlags: (flags = {}) => {
       Object.assign(physicsDebugFlags, flags);

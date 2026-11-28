@@ -243,6 +243,7 @@ export function createCreatureController(skeletonData, world, options = {}) {
   let currentMood = 'calm';
   let postureOverlay = null;
   let airborneState = { active: false, pelvisAirOffsetY: 0 };
+  let lateralCmd = { active: false, vx: 0, vz: 0, allowScramble: true };
 
   function sampleLocalSlopes(px, pz, h) {
     const fwdX = Math.cos(h);
@@ -582,6 +583,9 @@ export function createCreatureController(skeletonData, world, options = {}) {
 
     // Solve FK grounding adjustment for pelvis_ty
     const activeGroundSide = isMovingGait ? stanceSide : 'r';
+    if (Number.isFinite(postureOverlay?.groundRefY)) {
+      baseY = postureOverlay.groundRefY + ZERO_POSE_PELVIS_HEIGHT;
+    }
     if (airborneState.active || postureOverlay?.overrideFootGrounding) {
       const targetAirTy = airborneState.active
         ? airborneState.pelvisAirOffsetY
@@ -791,7 +795,54 @@ export function createCreatureController(skeletonData, world, options = {}) {
 
     // Advance XZ kinematics with walkability + optional Rapier KCC collision resolution
     let movedDist = 0;
-    if (speed > 1e-4 && !blocked) {
+    if (lateralCmd.active) {
+      blocked = false;
+      blockedReason = null;
+      const spdLat = Math.hypot(lateralCmd.vx, lateralCmd.vz);
+      const clampedLatSpd = Math.min(2.2, spdLat);
+      const scaleLat = spdLat > 1e-5 ? clampedLatSpd / spdLat : 0;
+      let desiredDx = lateralCmd.vx * scaleLat * dt;
+      let desiredDz = lateralCmd.vz * scaleLat * dt;
+      let resolvedDy = 0;
+      let physicsBlocked = false;
+
+      if (physicsResolver && clampedLatSpd > 1e-4) {
+        const pRes = physicsResolver({
+          currentX: posX,
+          currentY: world.sampleHeight(posX, posZ) + stepUpOffset,
+          currentZ: posZ,
+          desiredDx,
+          desiredDz,
+        });
+        if (pRes) {
+          desiredDx = pRes.dx;
+          desiredDz = pRes.dz;
+          resolvedDy = pRes.dy || 0;
+          physicsBlocked = Boolean(pRes.blocked);
+        }
+      }
+
+      const nextX = posX + desiredDx;
+      const nextZ = posZ + desiredDz;
+      const canStep = !physicsBlocked && (isWalkable(nextX, nextZ) || (lateralCmd.allowScramble && world.sampleHeight(nextX, nextZ) >= world.waterLevel + 0.15));
+      if (canStep) {
+        posX = nextX;
+        posZ = nextZ;
+        const nextTerrainH = world.sampleHeight(posX, posZ);
+        if (physicsResolver && Math.abs(resolvedDy) > 1e-4) {
+          stepUpOffset = clamp((baseY - ZERO_POSE_PELVIS_HEIGHT) + resolvedDy - nextTerrainH, 0, 0.35);
+        } else {
+          stepUpOffset = moveToward(stepUpOffset, 0, 1.8 * dt);
+        }
+        baseY = nextTerrainH + stepUpOffset + ZERO_POSE_PELVIS_HEIGHT;
+        movedDist = Math.hypot(desiredDx, desiredDz);
+        speed = movedDist / Math.max(1e-5, dt);
+        currentSlopeDeg = world.slopeDegreesAt(posX, posZ);
+      } else {
+        speed = 0;
+        movedDist = 0;
+      }
+    } else if (speed > 1e-4 && !blocked) {
       const fwdX = Math.cos(heading);
       const fwdZ = -Math.sin(heading);
       const stepDist = speed * dt;
@@ -947,6 +998,7 @@ export function createCreatureController(skeletonData, world, options = {}) {
     turnPhase = 0;
     idleTime = 0;
     walkBlend = speed > 0.05 ? 1 : 0;
+    lateralCmd = { active: false, vx: 0, vz: 0, allowScramble: true };
     pelvisTy = 0;
     groundingError = 0;
     maxAbsGroundingError = 0;
@@ -1018,7 +1070,24 @@ export function createCreatureController(skeletonData, world, options = {}) {
   }
 
   function setPostureOverlay(overlay) {
+    const hadGroundOverride = Number.isFinite(postureOverlay?.groundRefY);
     postureOverlay = overlay || null;
+    if (hadGroundOverride && !Number.isFinite(postureOverlay?.groundRefY)) {
+      baseY = world.sampleHeight(posX, posZ) + ZERO_POSE_PELVIS_HEIGHT;
+    }
+  }
+
+  function setLateralMove(next) {
+    if (!next || !next.active) {
+      lateralCmd = { active: false, vx: 0, vz: 0, allowScramble: true };
+      return;
+    }
+    lateralCmd = {
+      active: true,
+      vx: Number(next.vx) || 0,
+      vz: Number(next.vz) || 0,
+      allowScramble: next.allowScramble !== false,
+    };
   }
 
   function setAirbornePose(next) {
@@ -1052,6 +1121,7 @@ export function createCreatureController(skeletonData, world, options = {}) {
     setMood,
     getMood: () => currentMood,
     setPostureOverlay,
+    setLateralMove,
     setAirbornePose,
     setPhysicsResolver: (fn) => {
       physicsResolver = typeof fn === 'function' ? fn : null;
