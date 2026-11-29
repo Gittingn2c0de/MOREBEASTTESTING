@@ -1,9 +1,12 @@
 /**
- * I1 & H1c Rule-Based Reflexes & Hit Reactions (faster than the cortex).
+ * I1, H1c, & S1b Rule-Based + Learned-Strategy Reflexes & Hit Reactions.
+ * Faster than the LLM cortex (runs every physics step with zero model call).
  * Handles:
  *  - H1c pinch-hold of creature capsule ('held')
- *  - Ballistic threat reflexes: 'dodge' (<= 2.2 m/s perpendicular/walkable sidestep) and 'flinch' (< 0.6 s)
- *  - Dynamic/hand impact reactions: 'stagger' (light hit) and 'knockdown' (heavy hit, ~3.4 s input-locked)
+ *  - Dynamic/hand impact reactions: 'stagger' (light hit) and 'knockdown' (heavy hit, ~3.4 s)
+ *  - Ballistic & telegraphing threat reflexes ('dodge', 'flinch', 'retreat_to_shelter',
+ *    'raise_canopy', 'raise_wall', 'raise_deflector', 'dig_trench', 'move_away_far')
+ *  - S1b episode outcome tracking -> updates strategy bandit + discomfort signals
  *
  * Pure engine module — zero Three.js or DOM imports.
  */
@@ -30,17 +33,25 @@ export function createReactionsController({
   handController = null,
   navigation = null,
   terrain = null,
+  structureManager = null,
+  objectSpawner = null,
+  learningController = null,
+  defensePolicy = null, // 'none' | 'dodge_only' | 'fixed_build' | 'adaptive'
   onEvent = null,
 } = {}) {
   if (!controller) {
     throw new Error('createReactionsController requires creature controller');
   }
 
+  let policy = defensePolicy || (learningController ? 'adaptive' : 'dodge_only');
   let activeReaction = null; // null | { type, elapsed, duration, ... }
   let hitCooldown = 0;
   let heldTime = 0;
   let wasHeld = false;
-  let heldAnchorHeightOffset = 0.92;
+  let simTimeS = 0;
+
+  // S1b tracked threat episodes: threatKey -> episode tracker
+  const activeEpisodes = new Map();
 
   const stats = {
     dodgeCount: 0,
@@ -77,12 +88,10 @@ export function createReactionsController({
 
     let candDirs = [];
     if (vHoriz >= 0.35) {
-      // Perpendicular to object velocity
       const px = -vz / vHoriz;
       const pz = vx / vHoriz;
       candDirs.push({ dx: px, dz: pz }, { dx: -px, dz: -pz });
     } else {
-      // Nearly vertical drop: move away from impact center or lateral to heading
       const rx = pos.x - ix;
       const rz = pos.z - iz;
       const rLen = Math.hypot(rx, rz);
@@ -115,15 +124,16 @@ export function createReactionsController({
     return best || { dx: -Math.sin(heading), dz: -Math.cos(heading), clearDist: neededClear, score: 0 };
   }
 
-  function startDodge(threat, state) {
+  function startDodge(threat, state, clearMult = 1.0) {
     const dir = pickBestDodgeDirection(state.position, state.heading, threat);
     interruptSkillRule('dodge');
     const curImpactDist = Math.hypot(
       state.position.x - (threat.impactPos?.x ?? state.position.x),
       state.position.z - (threat.impactPos?.z ?? state.position.z)
     );
-    const neededMove = clamp(dir.clearDist - curImpactDist + 0.35, 0.8, 2.3);
-    const dur = clamp(neededMove / DODGE_MAX_SPEED_MPS + 0.16, 0.45, 1.25);
+    const targetClear = dir.clearDist * clearMult;
+    const neededMove = clamp(targetClear - curImpactDist + 0.35, 0.8, 2.8 * clearMult);
+    const dur = clamp(neededMove / DODGE_MAX_SPEED_MPS + 0.16, 0.45, 1.6);
 
     activeReaction = {
       type: 'dodge',
@@ -133,7 +143,7 @@ export function createReactionsController({
       impactPos: threat.impactPos ? { ...threat.impactPos } : { x: state.position.x, z: state.position.z },
       dirX: dir.dx,
       dirZ: dir.dz,
-      clearDist: dir.clearDist,
+      clearDist: targetClear,
     };
     stats.dodgeCount++;
     stats.lastReaction = 'dodge';
@@ -180,6 +190,10 @@ export function createReactionsController({
     stats.staggerCount++;
     stats.hitCount++;
     stats.lastReaction = 'stagger';
+    if (learningController) {
+      learningController.addDiscomfort(clamp(0.12 + (contact.energyJ || 0) / 100000, 0.12, 0.28), 'stagger');
+      markEpisodeHit(contact, 'glancing');
+    }
     emit('creature_hit', {
       rule: 'RULE',
       severity: 'light',
@@ -207,6 +221,10 @@ export function createReactionsController({
     stats.knockdownCount++;
     stats.hitCount++;
     stats.lastReaction = 'knockdown';
+    if (learningController) {
+      learningController.addDiscomfort(clamp(0.26 + (contact.energyJ || 0) / 150000, 0.26, 0.52), 'knockdown');
+      markEpisodeHit(contact, 'direct_hit');
+    }
     emit('creature_hit', {
       rule: 'RULE',
       severity: 'heavy',
@@ -215,6 +233,46 @@ export function createReactionsController({
       archetype: contact.archetype || contact.sourceKind,
       energyJ: Number((contact.energyJ ?? 0).toFixed(1)),
     });
+  }
+
+  function markEpisodeHit(contact, severityOutcome) {
+    const ep = activeEpisodes.get(contact.id) || Array.from(activeEpisodes.values())[0];
+    if (!ep) {
+      if (learningController) {
+        learningController.recordEpisode({
+          archetype: contact.archetype || contact.sourceKind || 'hazard',
+          mode: 'drop',
+          tti: 1.0,
+          strategy: policy === 'none' ? 'flinch' : 'dodge_perp',
+          outcome: severityOutcome,
+          energyJ: contact.energyJ || 0,
+          discomfortDelta: severityOutcome === 'direct_hit' ? 0.32 : 0.15,
+        });
+      }
+      return;
+    }
+    ep.hitOccurred = true;
+    ep.hitOutcome = severityOutcome;
+    ep.hitEnergyJ = Math.max(ep.hitEnergyJ || 0, contact.energyJ || 0);
+  }
+
+  function notifyStructureOutcome(structOutcome) {
+    if (!structOutcome) return;
+    const ep = activeEpisodes.get(structOutcome.impactorId) || Array.from(activeEpisodes.values())[0];
+    if (structOutcome.outcome === 'fractured') {
+      if (learningController) {
+        learningController.addDiscomfort(0.18, 'structure_broke');
+      }
+      if (ep) {
+        ep.structureBroke = true;
+        ep.structureOutcome = 'structure_broke';
+      }
+    } else if (structOutcome.outcome === 'held') {
+      if (ep && !ep.structureBroke) {
+        ep.structureHeld = true;
+        ep.structureOutcome = 'structure_held';
+      }
+    }
   }
 
   function finishActiveReaction() {
@@ -235,7 +293,7 @@ export function createReactionsController({
         state.position.x - activeReaction.impactPos.x,
         state.position.z - activeReaction.impactPos.z
       );
-      if (distFromImpact < activeReaction.clearDist && u < 0.82) {
+      if (distFromImpact < activeReaction.clearDist && u < 0.85) {
         const ramp = smoothstep(0, 0.14, u);
         controller.setLateralMove({
           active: true,
@@ -319,17 +377,12 @@ export function createReactionsController({
         },
       });
     } else if (activeReaction.type === 'knockdown') {
-      // ~3.45s knockdown: drop (0..0.55s) -> prone/supine hold (0.55..1.85s) -> push-up/stand (1.85..3.45s)
       controller.setCommand({ speed: 0, turnRate: 0, stop: true });
       const t = activeReaction.elapsed;
       let downW = 0;
-      if (t < 0.55) {
-        downW = smoothstep(0, 0.55, t);
-      } else if (t < 1.85) {
-        downW = 1.0;
-      } else {
-        downW = 1 - smoothstep(1.85, activeReaction.duration, t);
-      }
+      if (t < 0.55) downW = smoothstep(0, 0.55, t);
+      else if (t < 1.85) downW = 1.0;
+      else downW = 1 - smoothstep(1.85, activeReaction.duration, t);
 
       if (t < 0.35) {
         const knockSpeed = (1 - t / 0.35) * 1.35;
@@ -343,7 +396,6 @@ export function createReactionsController({
         controller.setLateralMove({ active: false });
       }
 
-      // Drop pelvis near terrain safely while pitching pelvis/trunk and bending knees
       controller.setPostureOverlay({
         disableStancePin: true,
         overrideFootGrounding: true,
@@ -375,13 +427,135 @@ export function createReactionsController({
     }
   }
 
+  function gatherNearestThreat(state) {
+    const dynPred = physicsWorld?.predictThreats
+      ? physicsWorld.predictThreats(state.position, 16, { heading: state.heading })?.threats || []
+      : [];
+    const pendPred = objectSpawner?.getPendingThreats
+      ? objectSpawner.getPendingThreats(state.position, 16, { heading: state.heading }) || []
+      : [];
+    const combined = [...pendPred, ...dynPred];
+    if (combined.length === 0) return { threats: [], nearestThreat: null };
+    combined.sort((a, b) => a.timeToImpact - b.timeToImpact);
+    return { threats: combined, nearestThreat: combined[0] };
+  }
+
+  function executeDefensiveStrategy(strategy, threat, state) {
+    if (!threat) return false;
+    switch (strategy) {
+      case 'flinch':
+        if (activeReaction?.type !== 'flinch' && activeReaction?.type !== 'dodge') {
+          startFlinch(threat);
+          return true;
+        }
+        return false;
+      case 'dodge_perp':
+        if (activeReaction?.type !== 'dodge') {
+          startDodge(threat, state, 1.0);
+          return true;
+        }
+        return false;
+      case 'move_away_far':
+        if (activeReaction?.type !== 'dodge') {
+          startDodge(threat, state, 1.55);
+          return true;
+        }
+        return false;
+      case 'retreat_to_shelter':
+        if (skillExecutor && structureManager) {
+          const curSkill = skillExecutor.getActiveSkill?.();
+          if (curSkill?.name !== 'retreat_to') {
+            const res = skillExecutor.startSkill('retreat_to', { target: 'shelter' });
+            if (res.ok) return true;
+          } else {
+            return true;
+          }
+        }
+        startDodge(threat, state, 1.0);
+        return true;
+      case 'raise_canopy':
+      case 'raise_wall':
+      case 'raise_deflector':
+      case 'dig_trench': {
+        if (!skillExecutor) {
+          startDodge(threat, state, 1.0);
+          return true;
+        }
+        const kind = strategy === 'raise_canopy'
+          ? 'canopy'
+          : (strategy === 'raise_wall' ? 'wall' : (strategy === 'raise_deflector' ? 'deflector' : 'pit'));
+        const needMat = threat.energy > 35000 ? 'stone' : 'wood_light';
+        const curSkill = skillExecutor.getActiveSkill?.();
+        if (curSkill?.name === 'build_structure') return true;
+        const res = skillExecutor.startSkill(
+          'build_structure',
+          { kind, material: needMat, urgentDurationS: 1.05 },
+          { threat, urgentDurationS: 1.05 }
+        );
+        if (res.ok) {
+          const ep = activeEpisodes.get(threat.id);
+          if (ep) ep.matterCost = res.skill?.data?.layout?.matterCost || 10;
+          return true;
+        }
+        startDodge(threat, state, 1.0);
+        return true;
+      }
+      default:
+        startDodge(threat, state, 1.0);
+        return true;
+    }
+  }
+
+  function stepTrackedEpisodes(allThreats, state) {
+    if (!learningController || activeEpisodes.size === 0) return;
+    const activeIds = new Set(allThreats.map((t) => t.id));
+    for (const [id, ep] of Array.from(activeEpisodes.entries())) {
+      const stillTracked = activeIds.has(id);
+      const elapsedSinceStart = simTimeS - ep.startedAtS;
+      const expectedFinish = ep.initialTti + 0.65;
+      if ((!stillTracked && elapsedSinceStart >= 0.45) || ep.hitOccurred || ep.structureBroke || elapsedSinceStart >= expectedFinish + 1.4) {
+        let outcome = 'no_contact';
+        if (ep.hitOccurred) {
+          outcome = ep.hitOutcome || 'direct_hit';
+        } else if (ep.structureBroke) {
+          outcome = 'structure_broke';
+        } else if (ep.structureHeld) {
+          outcome = 'structure_held';
+        } else {
+          // Near-miss discomfort if object landed very close
+          if (ep.minDistM < 1.9 && ep.energyJ >= 50) {
+            learningController.addDiscomfort(0.07, 'near_miss');
+          }
+          outcome = 'no_contact';
+        }
+        const disDelta = Math.max(0, learningController.getDiscomfort() - ep.startDiscomfort);
+        learningController.recordEpisode({
+          archetype: ep.archetype,
+          mode: ep.mode,
+          telegraph_s: ep.telegraph_s,
+          tti: ep.initialTti,
+          situationKey: ep.situationKey,
+          strategy: ep.strategy,
+          outcome,
+          energyJ: ep.energyJ,
+          mass_kg: ep.mass_kg,
+          matterCost: ep.matterCost || 0,
+          timeCostS: Number(elapsedSinceStart.toFixed(2)),
+          discomfortDelta: disDelta,
+        });
+        activeEpisodes.delete(id);
+      }
+    }
+  }
+
   function step(dt) {
     if (!Number.isFinite(dt) || dt <= 0) return;
+    simTimeS += dt;
     if (hitCooldown > 0) hitCooldown = Math.max(0, hitCooldown - dt);
 
     const state = controller.getTelemetry();
 
-    // 1. H1c pinch-hold on creature capsule takes priority
+    // 1. H1c pinch-hold on creature capsule
     const heldInfo = handController?.getHeldCreatureState?.();
     if (heldInfo?.active) {
       if (!wasHeld) {
@@ -391,7 +565,6 @@ export function createReactionsController({
         stats.lastReaction = 'held';
         finishActiveReaction();
         interruptSkillRule('held');
-        heldAnchorHeightOffset = clamp((heldInfo.pinchWorld.y - state.groundY), 0.35, 1.35);
       }
       heldTime += dt;
       const gx = heldInfo.pinchWorld.x;
@@ -430,7 +603,7 @@ export function createReactionsController({
       emit('creature_released', { rule: 'RULE', heldSec: Number(heldTime.toFixed(2)) });
     }
 
-    // 2. Consume creature collisions -> trigger stagger / knockdown
+    // 2. Consume creature collisions -> stagger / knockdown
     if (physicsWorld && typeof physicsWorld.consumeCreatureContacts === 'function') {
       const contacts = physicsWorld.consumeCreatureContacts();
       if (contacts.length > 0 && hitCooldown <= 0 && activeReaction?.type !== 'knockdown') {
@@ -451,34 +624,123 @@ export function createReactionsController({
       }
     }
 
-    // 3. Step active reaction (knockdown locks out lower-priority reflexes until get-up finishes)
+    // 3. Step active reaction
     if (activeReaction) {
       stepReactionPose(dt, state);
-      if (activeReaction?.type === 'knockdown') return;
+      if (activeReaction?.type === 'knockdown') {
+        stepTrackedEpisodes([], state);
+        return;
+      }
     }
 
-    // 4. Ballistic threat reflex check (dodge vs flinch)
-    if (physicsWorld && typeof physicsWorld.predictThreats === 'function') {
-      const pred = physicsWorld.predictThreats(state.position, 14, { heading: state.heading });
-      const nt = pred?.nearestThreat;
-      if (
-        nt &&
-        (nt.energy ?? 0) >= LIGHT_HIT_ENERGY_J &&
-        nt.timeToImpact >= 0.18 &&
-        nt.timeToImpact <= 3.0 &&
-        nt.impactDistM <= 1.2
-      ) {
-        if (nt.timeToImpact < FLINCH_TTI_THRESHOLD_S) {
-          if (activeReaction?.type !== 'flinch' && activeReaction?.type !== 'dodge') {
-            startFlinch(nt);
+    // 4. Threat detection & defensive reflex/bandit selection
+    const { threats: allThreats, nearestThreat: nt } = gatherNearestThreat(state);
+    for (const t of allThreats) {
+      const ep = activeEpisodes.get(t.id);
+      if (ep) {
+        ep.minDistM = Math.min(ep.minDistM, t.impactDistM ?? 99);
+      }
+    }
+
+    if (
+      nt &&
+      (nt.energy ?? 0) >= LIGHT_HIT_ENERGY_J &&
+      nt.timeToImpact >= 0.14 &&
+      nt.timeToImpact <= 4.8 &&
+      nt.impactDistM <= 1.85
+    ) {
+      let ep = activeEpisodes.get(nt.id);
+      if (!ep) {
+        if (learningController) learningController.recordHazardSeen(nt.energy || 0);
+        const shelterHit = structureManager?.findNearestShelter
+          ? structureManager.findNearestShelter(state.position, { maxDist: 10, requireOverheadCover: true })
+          : null;
+        const underCoverNow = structureManager?.isPointUnderCover
+          ? structureManager.isPointUnderCover(state.position, nt)
+          : { covered: false, remainingRoofStrengthJ: 0 };
+
+        let chosenStrategy = 'dodge_perp';
+        let sitKey = 'heavy|gt3s|open|flat';
+
+        if (policy === 'none') {
+          chosenStrategy = 'flinch';
+        } else if (policy === 'dodge_only') {
+          chosenStrategy = nt.timeToImpact < FLINCH_TTI_THRESHOLD_S ? 'flinch' : 'dodge_perp';
+        } else if (policy === 'fixed_build') {
+          // Non-learning fixed priority policy (tries building wood wall/canopy when >= 1.3s TTI, else dodge)
+          chosenStrategy = nt.timeToImpact >= 1.35 && (structureManager?.getMatterBudget?.() ?? 0) >= 10
+            ? 'raise_wall'
+            : (nt.timeToImpact < FLINCH_TTI_THRESHOLD_S ? 'flinch' : 'dodge_perp');
+        } else if (learningController) {
+          // Adaptive bandit policy
+          if (underCoverNow.covered && underCoverNow.remainingRoofStrengthJ >= (nt.energy || 0)) {
+            chosenStrategy = 'retreat_to_shelter';
+          } else {
+            const slopeDeg = state.slopeDeg ?? 0;
+            const waterDist = terrain ? (state.groundY - (terrain.waterLevel ?? 0)) : 5;
+            const tFlag = slopeDeg >= 15 ? 'slope' : (waterDist < 0.8 ? 'near_water' : 'flat');
+            const sel = learningController.selectStrategy({
+              threat: nt,
+              timeToImpact: nt.timeToImpact,
+              shelterAvailable: Boolean(shelterHit),
+              availableMatter: structureManager?.getMatterBudget ? structureManager.getMatterBudget() : 0,
+              hasShovel: Boolean(skillExecutor?.getCarriedObject?.()?.affordances?.includes('tool_dig')),
+              terrainFlag: tFlag,
+            });
+            chosenStrategy = sel.strategy;
+            sitKey = sel.situationKey;
           }
-        } else if (nt.timeToImpact >= 0.3) {
-          if (activeReaction?.type !== 'dodge') {
-            startDodge(nt, state);
+        }
+
+        ep = {
+          threatId: nt.id,
+          archetype: nt.archetype || 'hazard',
+          mode: nt.mode || (Math.hypot(nt.velocity?.x || 0, nt.velocity?.z || 0) > 2 ? 'throw' : 'drop'),
+          telegraph_s: nt.telegraphRemainingS ?? (nt.telegraphing ? 1.5 : 0),
+          initialTti: nt.timeToImpact,
+          strategy: chosenStrategy,
+          situationKey: sitKey,
+          energyJ: nt.energy || 0,
+          mass_kg: nt.mass_kg || 0,
+          matterCost: 0,
+          startDiscomfort: learningController?.getDiscomfort ? learningController.getDiscomfort() : 0,
+          minDistM: nt.impactDistM ?? 99,
+          hitOccurred: false,
+          structureBroke: false,
+          structureHeld: false,
+          startedAtS: simTimeS,
+        };
+        activeEpisodes.set(nt.id, ep);
+
+        if (policy !== 'none') {
+          if (underCoverNow.covered && underCoverNow.remainingRoofStrengthJ >= (nt.energy || 0)) {
+            // Safely under strong intact roof — hold cover instead of jumping out
+            ep.strategy = 'retreat_to_shelter';
+          } else {
+            executeDefensiveStrategy(chosenStrategy, nt, state);
+          }
+        }
+      } else if (policy !== 'none') {
+        // Already tracking this threat: check if building or retreating needs emergency last-second dodge!
+        const underCoverNow = structureManager?.isPointUnderCover
+          ? structureManager.isPointUnderCover(state.position, nt)
+          : { covered: false, remainingRoofStrengthJ: 0 };
+        if (underCoverNow.covered && underCoverNow.remainingRoofStrengthJ >= (nt.energy || 0)) {
+          // Stay safely under roof
+        } else if (nt.timeToImpact < 0.88 && nt.impactDistM <= 1.25 && activeReaction?.type !== 'dodge') {
+          const curSk = skillExecutor?.getActiveSkill?.();
+          if (curSk?.name !== 'retreat_to') {
+            if (nt.timeToImpact < FLINCH_TTI_THRESHOLD_S) {
+              startFlinch(nt);
+            } else {
+              startDodge(nt, state, 1.0);
+            }
           }
         }
       }
     }
+
+    stepTrackedEpisodes(allThreats, state);
   }
 
   function reset() {
@@ -490,11 +752,16 @@ export function createReactionsController({
     }
     hitCooldown = 0;
     heldTime = 0;
+    simTimeS = 0;
+    activeEpisodes.clear();
   }
 
   return {
     step,
     reset,
+    notifyStructureOutcome,
+    setDefensePolicy: (next) => { policy = next || 'adaptive'; },
+    getDefensePolicy: () => policy,
     isLocked: () => Boolean(wasHeld || activeReaction),
     isInputLocked: () => Boolean(wasHeld || activeReaction?.type === 'knockdown'),
     getActiveReaction: () =>

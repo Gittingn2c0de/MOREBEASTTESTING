@@ -119,6 +119,26 @@ export const SKILL_CATALOG = Object.freeze({
     args: '{ tool: "dig", x?: number, z?: number, target?: string|{x,z} }',
     description: 'Swing the carried tool at a ground target (e.g. dig a hole with a carried shovel).',
   },
+  build_structure: {
+    name: 'build_structure',
+    args: '{ kind: "wall"|"canopy"|"lean_to"|"deflector"|"pit"|"berm"|"compose", material?: "wood"|"stone"|"metal", size?: object, near?: {x,z}, spec?: object }',
+    description: 'Construct a validated defensive structure, berm, or trench within 6m reach using creative parity limits.',
+  },
+  fortify: {
+    name: 'fortify',
+    args: '{ structure?: string }',
+    description: 'Repair or reinforce an existing built structure near you.',
+  },
+  dismantle: {
+    name: 'dismantle',
+    args: '{ structure?: string }',
+    description: 'Dissolve a creature-owned structure and refund part of its matter cost.',
+  },
+  retreat_to: {
+    name: 'retreat_to',
+    args: '{ target?: "structure"|"home"|string }',
+    description: 'Move quickly under an intact shelter or back to your home spot.',
+  },
 });
 
 export const SKILL_NAMES = Object.freeze(Object.keys(SKILL_CATALOG));
@@ -555,6 +575,26 @@ export function sanitizeSkillArgs(skillName, rawArgs = {}) {
         if (Number.isFinite(nz)) args.z = nz;
         else delete args.z;
       }
+      break;
+    }
+    case 'build_structure': {
+      const validKinds = ['wall', 'canopy', 'lean_to', 'deflector', 'pit', 'berm', 'compose'];
+      const rk = String(args.kind || 'canopy').trim().toLowerCase();
+      args.kind = validKinds.includes(rk) ? rk : 'canopy';
+      args.material = String(args.material || 'wood').trim().toLowerCase();
+      if (args.persistent !== undefined) args.persistent = Boolean(args.persistent);
+      break;
+    }
+    case 'fortify':
+    case 'dismantle': {
+      if (args.structure !== undefined) args.structure = String(args.structure).trim();
+      else if (args.target !== undefined) args.structure = String(args.target).trim();
+      break;
+    }
+    case 'retreat_to': {
+      if (args.target !== undefined) args.target = String(args.target).trim();
+      else if (args.structure !== undefined) args.target = String(args.structure).trim();
+      else args.target = 'shelter';
       break;
     }
     default:

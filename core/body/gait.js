@@ -107,7 +107,7 @@ export function createCreatureController(skeletonData, world, options = {}) {
     return r ? clamp(value, r[0], r[1]) : value;
   }
 
-  function classifyUnwalkable(x, z, scrambleOk = allowScramble) {
+  function classifyUnwalkable(x, z, scrambleOk = allowScramble, ignoreDynamic = cmdIgnoreDynamicNav) {
     if (Math.abs(x) >= halfWorld || Math.abs(z) >= halfWorld) return 'out_of_bounds';
     const h = world.sampleHeight(x, z);
     if (!Number.isFinite(h) || h < waterLevel + MIN_WATER_CLEARANCE) return 'water';
@@ -125,22 +125,22 @@ export function createCreatureController(skeletonData, world, options = {}) {
     }
     if (world.navigation) {
       const ok = typeof world.navigation.isTraversable === 'function'
-        ? world.navigation.isTraversable(x, z, { allowScramble: scrambleOk })
+        ? world.navigation.isTraversable(x, z, { allowScramble: scrambleOk, ignoreDynamic })
         : world.navigation.isWalkable(x, z);
       if (!ok) return 'navigation';
     }
     return null;
   }
 
-  function isWalkable(x, z, scrambleOk = allowScramble) {
+  function isWalkable(x, z, scrambleOk = allowScramble, ignoreDynamic = cmdIgnoreDynamicNav) {
     if (Math.abs(x) >= halfWorld || Math.abs(z) >= halfWorld) return false;
     if (world.navigation) {
       if (typeof world.navigation.isTraversable === 'function') {
-        return world.navigation.isTraversable(x, z, { allowScramble: scrambleOk });
+        return world.navigation.isTraversable(x, z, { allowScramble: scrambleOk, ignoreDynamic });
       }
       return world.navigation.isWalkable(x, z);
     }
-    return classifyUnwalkable(x, z, scrambleOk) === null;
+    return classifyUnwalkable(x, z, scrambleOk, ignoreDynamic) === null;
   }
 
   // Transform helpers between FK pelvis-root frame and world coordinates
@@ -197,6 +197,7 @@ export function createCreatureController(skeletonData, world, options = {}) {
   let cmdTurnRate = 0;
   let cmdStop = false;
   let cmdScramble = false;
+  let cmdIgnoreDynamicNav = false;
   let stopLatch = false;
   let stopDecelRate = SPEED_DECEL;
 
@@ -709,6 +710,9 @@ export function createCreatureController(skeletonData, world, options = {}) {
     if (cmd.scramble !== undefined) {
       cmdScramble = Boolean(cmd.scramble);
     }
+    if (cmd.ignoreDynamicNav !== undefined) {
+      cmdIgnoreDynamicNav = Boolean(cmd.ignoreDynamicNav);
+    }
     if (cmd.stop !== undefined) {
       const nextStop = Boolean(cmd.stop);
       if (nextStop && !cmdStop) {
@@ -747,7 +751,7 @@ export function createCreatureController(skeletonData, world, options = {}) {
         blockedReason === 'dynamic_obstacle' ||
         blockedReason === 'static_collider' ||
         blockedReason === 'physics_blocked';
-      if (desiredSpeed <= 0.01) {
+      if (cmdStop || stopLatch || (desiredSpeed <= 0.01 && Math.abs(desiredTurn) <= 0.01)) {
         blocked = false;
         blockedReason = null;
         blockedRetryTimer = 0;
@@ -987,6 +991,8 @@ export function createCreatureController(skeletonData, world, options = {}) {
     cmdSpeed = speed;
     cmdTurnRate = 0;
     cmdStop = false;
+    cmdScramble = false;
+    cmdIgnoreDynamicNav = false;
     stopLatch = false;
     blocked = false;
     blockedReason = null;

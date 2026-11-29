@@ -39,6 +39,38 @@ export const VALID_AFFORDANCES = [
 export const VALID_SPAWN_MODES = ['drop', 'materialize', 'in_hand', 'throw'];
 export const VALID_SPAWN_NEARS = ['creature', 'point', 'landmark'];
 export const VALID_COLLIDERS = ['compound', 'hull', 'box'];
+export const DEFAULT_TELEGRAPH_S = 1.5;
+export const CREATURE_MAX_OWNED_OBJECTS = 20;
+
+// Crude threshold fracture strength (J/m^3) for built parts (S1 brief)
+export const MATERIAL_STRENGTH_J_PER_M3 = Object.freeze({
+  wood: 3e4,
+  wood_light: 3e4,
+  wood_dark: 3e4,
+  stone: 2e5,
+  ceramic: 2e5,
+  metal: 4e5,
+  metal_brushed: 4e5,
+  metal_rust: 4e5,
+  bone: 1.2e5,
+  plastic: 4e4,
+  rubber: 2e4,
+  glass: 1.5e4,
+  cloth: 5e3,
+  glow: 1.5e4,
+});
+
+export function getMaterialStrengthJPerM3(presetOrMat) {
+  const key = typeof presetOrMat === 'string'
+    ? presetOrMat.toLowerCase()
+    : String(presetOrMat?.preset || 'wood_light').toLowerCase();
+  if (MATERIAL_STRENGTH_J_PER_M3[key] !== undefined) {
+    return MATERIAL_STRENGTH_J_PER_M3[key];
+  }
+  if (key.includes('metal') || key.includes('steel') || key.includes('iron')) return 4e5;
+  if (key.includes('stone') || key.includes('rock') || key.includes('brick')) return 2e5;
+  return 3e4;
+}
 
 // 12 calibrated PBR presets under the island's warm sun & coastal haze
 export const MATERIAL_PRESETS = {
@@ -249,6 +281,12 @@ export function estimatePartVolume(part) {
   return wx * wy * wz;
 }
 
+export function computePartStrengthJ(part) {
+  const volumeM3 = estimatePartVolume(part || {});
+  const cMat = getMaterialStrengthJPerM3(part?.material?.preset || part?.material);
+  return cMat * volumeM3;
+}
+
 // -----------------------------------------------------------------------------
 // 11 Hand-Authored Multi-Part Archetypes (centered around local origin)
 // -----------------------------------------------------------------------------
@@ -457,12 +495,13 @@ export function validateAndClampObjectSpec(rawSpec) {
   }
 
   // Drop unknown top-level keys
-  const allowedTop = new Set(['name', 'archetype', 'parts', 'physics', 'affordances', 'spawn', 'lifetime_s']);
+  const allowedTop = new Set(['name', 'archetype', 'parts', 'physics', 'affordances', 'spawn', 'lifetime_s', 'owner']);
   for (const key of Object.keys(rawSpec)) {
     if (!allowedTop.has(key)) {
       changes.push(`dropped unknown field "${key}"`);
     }
   }
+  const owner = rawSpec.owner === 'creature' ? 'creature' : (rawSpec.owner === 'overseer' ? 'overseer' : undefined);
 
   let archetype = typeof rawSpec.archetype === 'string' && ARCHETYPES[rawSpec.archetype.toLowerCase()]
     ? rawSpec.archetype.toLowerCase()
@@ -745,11 +784,16 @@ export function validateAndClampObjectSpec(rawSpec) {
   }
   if (spawnMode === 'throw') {
     spawn.aim = rs.aim === 'offset' ? 'offset' : 'creature';
-    spawn.speed_mps = clamp(Number(rs.speed_mps) || 14, 5, 30);
-    spawn.spread_deg = clamp(Number(rs.spread_deg) || 2, 0, 15);
+    const rawSpd = Number(rs.speed_mps);
+    spawn.speed_mps = clamp(Number.isFinite(rawSpd) && rawSpd > 0 ? rawSpd : 14, 5, 30);
+    const rawSpread = Number(rs.spread_deg);
+    spawn.spread_deg = clamp(Number.isFinite(rawSpread) ? rawSpread : 2, 0, 15);
   }
-  if (rs.telegraph_s !== undefined) {
-    spawn.telegraph_s = clamp(Number(rs.telegraph_s) || 0, 0, 5);
+  if (rs.telegraph_s !== undefined && rs.telegraph_s !== null) {
+    const rawTele = Number(rs.telegraph_s);
+    spawn.telegraph_s = clamp(Number.isFinite(rawTele) ? rawTele : DEFAULT_TELEGRAPH_S, 0, 5);
+  } else if (spawnMode === 'drop' || spawnMode === 'throw') {
+    spawn.telegraph_s = DEFAULT_TELEGRAPH_S;
   }
 
   let lifetime_s;
@@ -767,6 +811,7 @@ export function validateAndClampObjectSpec(rawSpec) {
 
   const spec = {
     name,
+    ...(owner ? { owner } : {}),
     ...(archetype ? { archetype } : {}),
     parts,
     physics: {

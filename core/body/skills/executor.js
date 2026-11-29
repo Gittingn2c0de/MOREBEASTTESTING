@@ -19,6 +19,7 @@ import {
 } from './skills.js';
 import { validatePoseSkill, evaluatePoseKeyframes } from './poseValidator.js';
 import { solveArmIk, getPalmWorldPoint } from '../armIk.js';
+import { planBestStructurePlacement } from '../../structures/builder.js';
 
 function pathLengthM(path) {
   if (!Array.isArray(path) || path.length < 2) return 0;
@@ -60,6 +61,8 @@ export function createSkillExecutor({
   physics = null,
   objectSpawner = null,
   terrainEdits = null,
+  structureManager = null,
+  learningController = null,
   getDynamicObjects = null,
   onDigVisual = null,
   onEvent = null,
@@ -244,7 +247,7 @@ export function createSkillExecutor({
   function clearMotionOverrides() {
     controller.setAirbornePose({ active: false });
     controller.setPostureOverlay(null);
-    controller.setCommand({ speed: 0, turnRate: 0, stop: false, scramble: false });
+    controller.setCommand({ speed: 0, turnRate: 0, stop: false, scramble: false, ignoreDynamicNav: false });
   }
 
   function buildTargetContext(overseerPos = null) {
@@ -531,7 +534,7 @@ export function createSkillExecutor({
         if (!dyn.ok) return { ok: false, reason: dyn.reason };
         const obj = dyn.object;
         const approachRadius = Math.max(1.25, Math.max(obj.halfExtents?.x ?? 0.3, obj.halfExtents?.z ?? 0.3) + 0.9);
-        const approachPt = findApproachPointAround(obj.position.x, obj.position.z, approachRadius, state.position, true);
+        const approachPt = findApproachPointAround(obj.position.x, obj.position.z, approachRadius, state.position, true, true);
         if (!approachPt) return { ok: false, reason: 'unreachable' };
         return {
           ok: true,
@@ -575,7 +578,7 @@ export function createSkillExecutor({
         }
         const rawDist = Math.hypot(obj.position.x - state.position.x, obj.position.z - state.position.z);
         const reachDist = clamp(Math.max(0.46, Math.max(obj.halfExtents?.x ?? 0.2, obj.halfExtents?.z ?? 0.2) + 0.26), 0.46, 0.72);
-        const approachPt = findApproachPointAround(obj.position.x, obj.position.z, reachDist, state.position, false);
+        const approachPt = findApproachPointAround(obj.position.x, obj.position.z, reachDist, state.position, false, true);
         if (!approachPt) {
           return { ok: false, reason: 'unreachable' };
         }
@@ -631,7 +634,7 @@ export function createSkillExecutor({
         const dist = Math.hypot(px - state.position.x, pz - state.position.z);
         let approachPt = null;
         if (dist > 0.95) {
-          approachPt = findApproachPointAround(px, pz, 0.62, state.position, true);
+          approachPt = findApproachPointAround(px, pz, 0.62, state.position, true, true);
           if (!approachPt) return { ok: false, reason: 'unreachable' };
         }
         return {
@@ -672,8 +675,8 @@ export function createSkillExecutor({
         const standDist = Math.max(0.6, Math.max(obj.halfExtents?.x ?? 0.3, obj.halfExtents?.z ?? 0.3) + 0.48);
         const standX = obj.position.x - dxDir * standDist;
         const standZ = obj.position.z - dzDir * standDist;
-        const approachPt = findApproachPointAt(standX, standZ, state.position, true) ||
-          findApproachPointAround(obj.position.x, obj.position.z, standDist, state.position, true);
+        const approachPt = findApproachPointAt(standX, standZ, state.position, true, true) ||
+          findApproachPointAround(obj.position.x, obj.position.z, standDist, state.position, true, true);
         if (!approachPt) return { ok: false, reason: 'unreachable' };
         return {
           ok: true,
@@ -720,8 +723,8 @@ export function createSkillExecutor({
         const fwd = quatForwardXZ(obj.rotation);
         const seatStandX = obj.position.x + fwd.x * 0.62;
         const seatStandZ = obj.position.z + fwd.z * 0.62;
-        const approachPt = findApproachPointAt(seatStandX, seatStandZ, state.position, true) ||
-          findApproachPointAround(obj.position.x, obj.position.z, 0.65, state.position, true);
+        const approachPt = findApproachPointAt(seatStandX, seatStandZ, state.position, true, true) ||
+          findApproachPointAround(obj.position.x, obj.position.z, 0.65, state.position, true, true);
         if (!approachPt) return { ok: false, reason: 'unreachable' };
         const sitHeading = Math.atan2(-fwd.z, fwd.x);
         return {
@@ -760,7 +763,7 @@ export function createSkillExecutor({
           return { ok: false, reason: 'not_climbable' };
         }
         const standDist = Math.max(0.58, Math.max(obj.halfExtents?.x ?? 0.3, obj.halfExtents?.z ?? 0.3) + 0.45);
-        const approachPt = findApproachPointAround(obj.position.x, obj.position.z, standDist, state.position, true);
+        const approachPt = findApproachPointAround(obj.position.x, obj.position.z, standDist, state.position, true, true);
         if (!approachPt) return { ok: false, reason: 'unreachable' };
         return {
           ok: true,
@@ -825,36 +828,209 @@ export function createSkillExecutor({
         };
       }
 
+      case 'build_structure': {
+        const kind = args.kind || 'canopy';
+        if (kind === 'pit' || kind === 'berm') {
+          if (!terrainEdits) return { ok: false, reason: 'terrain_edits_unavailable' };
+          const tgtX = args.near?.x ?? (state.position.x + Math.cos(state.heading) * 1.4);
+          const tgtZ = args.near?.z ?? (state.position.z - Math.sin(state.heading) * 1.4);
+          const gH = terrain.sampleHeight(tgtX, tgtZ);
+          if (gH < (terrain.waterLevel ?? 0) + 0.1) {
+            return { ok: false, reason: 'in_water' };
+          }
+          return {
+            ok: true,
+            skill: skillName,
+            args,
+            clamped,
+            data: {
+              kind,
+              targetX: tgtX,
+              targetZ: tgtZ,
+              buildDur: options.urgentDurationS ?? 1.25,
+              label: `${kind} (${args.material || 'soil'})`,
+            },
+          };
+        }
+
+        if (!structureManager) return { ok: false, reason: 'structure_manager_unavailable' };
+        let threat = options.threat || null;
+        if (!threat && physics?.predictThreats) {
+          threat = physics.predictThreats(state.position, 16, { heading: state.heading })?.nearestThreat || null;
+        }
+        if (!threat && objectSpawner?.getPendingThreats) {
+          threat = objectSpawner.getPendingThreats(state.position, 16, { heading: state.heading })?.[0] || null;
+        }
+
+        const planned = planBestStructurePlacement({
+          kind,
+          material: args.material || 'wood',
+          size: args.size || null,
+          near: args.near || null,
+          creaturePos: state.position,
+          heading: state.heading,
+          threat,
+          heightAccess: terrain.heightAccess,
+          navigation: nav,
+          physicsWorld: physics,
+          placementObjects: placement?.objects || [],
+          existingStructures: structureManager.getStructures(),
+          availableMatter: structureManager.getMatterBudget(),
+          creatureOwnedCount: structureManager.getCreatureOwnedCount(),
+          parity: structureManager.getParity(),
+          existingSpec: kind === 'compose' ? (args.spec || null) : null,
+        });
+        if (!planned.ok) {
+          return { ok: false, reason: planned.reason || 'placement_rejected', detail: planned };
+        }
+        const totalVol = planned.layout.partStrengths.reduce((acc, p) => acc + p.volumeM3, 0);
+        const buildDur = clamp(options.urgentDurationS ?? (1.1 + Math.min(1.5, totalVol * 0.45)), 1.0, 2.8);
+        return {
+          ok: true,
+          skill: skillName,
+          args,
+          clamped,
+          data: {
+            kind,
+            material: planned.layout.material,
+            layout: planned.layout,
+            validationCheck: planned.validationCheck,
+            persistent: Boolean(args.persistent),
+            buildDur,
+            label: `${kind} (${planned.layout.material})`,
+          },
+        };
+      }
+
+      case 'fortify': {
+        if (!structureManager) return { ok: false, reason: 'structure_manager_unavailable' };
+        const st = structureManager.resolveStructureRef(args.structure || null, state.position);
+        if (!st || st.destroyed) return { ok: false, reason: 'structure_not_found' };
+        if (structureManager.getMatterBudget() < 8) return { ok: false, reason: 'insufficient_matter' };
+        const dist = Math.hypot(st.anchor.x - state.position.x, st.anchor.z - state.position.z);
+        const approachPt = dist > 2.6 ? findApproachPointAround(st.anchor.x, st.anchor.z, 1.8, state.position, true) : null;
+        return {
+          ok: true,
+          skill: skillName,
+          args,
+          clamped,
+          data: {
+            structureId: st.id,
+            targetX: st.anchor.x,
+            targetZ: st.anchor.z,
+            approachGoal: approachPt?.point || null,
+            approachPath: approachPt?.path || null,
+            label: `fortify ${st.id}`,
+          },
+        };
+      }
+
+      case 'dismantle': {
+        if (!structureManager) return { ok: false, reason: 'structure_manager_unavailable' };
+        const st = structureManager.resolveStructureRef(args.structure || null, state.position);
+        if (!st || st.destroyed) return { ok: false, reason: 'structure_not_found' };
+        if (st.owner !== 'creature') return { ok: false, reason: 'not_owned_by_creature' };
+        const dist = Math.hypot(st.anchor.x - state.position.x, st.anchor.z - state.position.z);
+        const approachPt = dist > 3.2 ? findApproachPointAround(st.anchor.x, st.anchor.z, 2.2, state.position, true) : null;
+        return {
+          ok: true,
+          skill: skillName,
+          args,
+          clamped,
+          data: {
+            structureId: st.id,
+            targetX: st.anchor.x,
+            targetZ: st.anchor.z,
+            approachGoal: approachPt?.point || null,
+            approachPath: approachPt?.path || null,
+            label: `dismantle ${st.id}`,
+          },
+        };
+      }
+
+      case 'retreat_to': {
+        const tgt = String(args.target || 'shelter').toLowerCase();
+        let dest = null;
+        let label = 'home';
+        let shelterId = null;
+
+        if (tgt !== 'home' && structureManager) {
+          const found = tgt === 'shelter' || tgt === 'structure'
+            ? structureManager.findNearestShelter(state.position, { maxDist: 45, requireOverheadCover: false })
+            : { structure: structureManager.resolveStructureRef(args.target, state.position) };
+          if (found?.structure && !found.structure.destroyed) {
+            dest = { x: found.structure.anchor.x, z: found.structure.anchor.z };
+            label = found.structure.id;
+            shelterId = found.structure.id;
+          }
+        }
+        if (!dest && learningController?.getHomeSpot) {
+          const hm = learningController.getHomeSpot();
+          if (hm) {
+            dest = { x: hm.x, z: hm.z };
+            label = 'home';
+          }
+        }
+        if (!dest && structureManager) {
+          const fallbackShelter = structureManager.findNearestShelter(state.position, { maxDist: 60 });
+          if (fallbackShelter?.structure) {
+            dest = { x: fallbackShelter.structure.anchor.x, z: fallbackShelter.structure.anchor.z };
+            label = fallbackShelter.structure.id;
+            shelterId = fallbackShelter.structure.id;
+          }
+        }
+        if (!dest) return { ok: false, reason: 'no_shelter_or_home' };
+
+        const app = findApproachPointAt(dest.x, dest.z, state.position, true, false);
+        if (!app) return { ok: false, reason: 'unreachable' };
+        return {
+          ok: true,
+          skill: skillName,
+          args,
+          clamped,
+          data: {
+            shelterId,
+            targetX: app.point.x,
+            targetZ: app.point.z,
+            path: app.path,
+            speed: 1.42,
+            label,
+          },
+        };
+      }
+
       default:
         return { ok: false, reason: `unhandled_skill:${skillName}` };
     }
   }
 
-  function findApproachPointAt(tx, tz, fromPos, allowScramble = true) {
+  function findApproachPointAt(tx, tz, fromPos, allowScramble = true, ignoreDynamic = false) {
     if (!nav) {
       return {
         point: { x: tx, z: tz },
         path: [{ x: fromPos.x, z: fromPos.z }, { x: tx, z: tz }],
       };
     }
-    const startPt = nav.isTraversable(fromPos.x, fromPos.z, { allowScramble })
+    const navOpts = { allowScramble, ignoreDynamic };
+    const startPt = nav.isTraversable(fromPos.x, fromPos.z, navOpts)
       ? { x: fromPos.x, z: fromPos.z }
-      : nav.findNearestWalkable(fromPos.x, fromPos.z, 8, { allowScramble });
+      : nav.findNearestWalkable(fromPos.x, fromPos.z, 8, navOpts);
     if (!startPt) return null;
-    const pt = nav.isTraversable(tx, tz, { allowScramble })
+    const pt = nav.isTraversable(tx, tz, navOpts)
       ? { x: tx, z: tz }
-      : nav.findNearestWalkable(tx, tz, 2.0, { allowScramble });
+      : nav.findNearestWalkable(tx, tz, 2.0, navOpts);
     if (!pt) return null;
-    const path = nav.findPath(startPt, pt, { allowScramble });
+    const path = nav.findPath(startPt, pt, navOpts);
     if (!path || path.length === 0) return null;
     return { point: pt, path };
   }
 
-  function findApproachPointAround(cx, cz, radius, fromPos, allowScramble = true) {
+  function findApproachPointAround(cx, cz, radius, fromPos, allowScramble = true, ignoreDynamic = false) {
+    const navOpts = { allowScramble, ignoreDynamic };
     const startPt = nav
-      ? (nav.isTraversable(fromPos.x, fromPos.z, { allowScramble })
+      ? (nav.isTraversable(fromPos.x, fromPos.z, navOpts)
         ? { x: fromPos.x, z: fromPos.z }
-        : nav.findNearestWalkable(fromPos.x, fromPos.z, 8, { allowScramble }))
+        : nav.findNearestWalkable(fromPos.x, fromPos.z, 8, navOpts))
       : { x: fromPos.x, z: fromPos.z };
     if (!startPt) return null;
 
@@ -866,8 +1042,8 @@ export function createSkillExecutor({
       const pz = cz + Math.sin(ang) * radius;
       if (Math.abs(px) >= terrain.worldSize * 0.48 || Math.abs(pz) >= terrain.worldSize * 0.48) continue;
       if (nav) {
-        if (!nav.isTraversable(px, pz, { allowScramble })) continue;
-        const p = nav.findPath(startPt, { x: px, z: pz }, { allowScramble });
+        if (!nav.isTraversable(px, pz, navOpts)) continue;
+        const p = nav.findPath(startPt, { x: px, z: pz }, navOpts);
         if (!p || p.length === 0) continue;
         const len = pathLengthM(p);
         if (!best || len < best.len) {
@@ -881,7 +1057,7 @@ export function createSkillExecutor({
       }
     }
     if (best) return { point: best.point, path: best.path };
-    return findApproachPointAt(cx, cz, fromPos, allowScramble);
+    return findApproachPointAt(cx, cz, fromPos, allowScramble, ignoreDynamic);
   }
 
   function finishActiveSkill(status, reason, measured = {}) {
@@ -932,11 +1108,16 @@ export function createSkillExecutor({
     // If transitioning from crouch/sitting/perched into locomotion/jump/stand/stretch/pose, clear overlay cleanly via gait transition
     if (
       postureState !== 'standing' &&
-      ['walk_to', 'wander', 'ascend', 'jump', 'turn_to', 'stand', 'pickup', 'drop', 'place', 'push', 'inspect', 'use_tool'].includes(prep.skill)
+      ['walk_to', 'wander', 'ascend', 'jump', 'turn_to', 'stand', 'pickup', 'drop', 'place', 'push', 'inspect', 'use_tool', 'build_structure', 'fortify', 'dismantle', 'retreat_to'].includes(prep.skill)
     ) {
-      postureState = 'standing';
-      seatedTargetRef = null;
-      controller.setPostureOverlay(null);
+      if (prep.skill !== 'stand') {
+        if (seatedTargetRef?.id && physics?.setCreatureCollision) {
+          physics.setCreatureCollision(seatedTargetRef.id, true);
+        }
+        postureState = 'standing';
+        seatedTargetRef = null;
+        controller.setPostureOverlay(null);
+      }
     }
 
     activeSkill = {
@@ -1296,10 +1477,34 @@ export function createSkillExecutor({
 
       case 'stand': {
         const dur = 0.55;
-        const w = 1 - smoothstep(0, dur, sk.elapsed);
+        const t = smoothstep(0, dur, sk.elapsed);
+        const w = 1 - t;
         controller.setCommand({ speed: 0, turnRate: 0, stop: state.speed > 0.05 });
         if (postureState === 'sitting') {
+          if (!sk.standAnchor) {
+            const standFrontX = sk.startPos.x + Math.cos(sk.startHeading) * 0.42;
+            const standFrontZ = sk.startPos.z - Math.sin(sk.startHeading) * 0.42;
+            sk.standAnchor = {
+              x: standFrontX,
+              z: standFrontZ,
+              groundY: terrain.sampleHeight(standFrontX, standFrontZ),
+            };
+          }
+          const nx = lerpNum(sk.startPos.x, sk.standAnchor.x, t);
+          const nz = lerpNum(sk.startPos.z, sk.standAnchor.z, t);
+          const curGh = terrain.sampleHeight(nx, nz);
+          controller.setAirbornePose({
+            active: true,
+            x: nx,
+            z: nz,
+            heading: sk.startHeading,
+            groundRefY: curGh,
+            pelvisAirOffsetY: 0,
+          });
+          controller.setAirbornePose({ active: false });
           controller.setPostureOverlay({
+            disableStancePin: true,
+            pelvisTyOffset: lerpNum(-0.42, 0, t),
             legJoints: {
               hip_flexion_r: { value: 1.42, weight: w },
               hip_flexion_l: { value: 1.42, weight: w },
@@ -1324,7 +1529,11 @@ export function createSkillExecutor({
           });
         }
         if (sk.elapsed >= dur) {
+          if (seatedTargetRef?.id && physics?.setCreatureCollision) {
+            physics.setCreatureCollision(seatedTargetRef.id, true);
+          }
           postureState = 'standing';
+          seatedTargetRef = null;
           finishActiveSkill('done', null, { posture: 'standing' });
         }
         break;
@@ -1651,7 +1860,7 @@ export function createSkillExecutor({
           break;
         }
         if (sk.phase === 'approach') {
-          const done = stepApproachPath(dt, sk.data.approachPath, sk.data.approachGoal, 1.0, true, 0.65);
+          const done = stepApproachPath(dt, sk.data.approachPath, sk.data.approachGoal, 1.0, true, 0.65, true);
           if (done === 'blocked') {
             finishActiveSkill('failed', state.blockedReason || 'blocked');
             break;
@@ -1703,7 +1912,7 @@ export function createSkillExecutor({
             sk.phaseTime = 0;
             controller.setCommand({ speed: 0, turnRate: 0, stop: true });
           } else {
-            const done = stepApproachPath(dt, sk.data.approachPath, sk.data.approachGoal, 1.05, false, 0.45);
+            const done = stepApproachPath(dt, sk.data.approachPath, sk.data.approachGoal, 1.05, false, 0.45, true);
             if (done === 'blocked') {
               finishActiveSkill('failed', state.blockedReason || 'blocked');
               break;
@@ -1839,7 +2048,7 @@ export function createSkillExecutor({
             sk.phase = 'place_reach';
             sk.phaseTime = 0;
           } else {
-            const done = stepApproachPath(dt, sk.data.approachPath, sk.data.approachGoal, 1.0, true, 0.55);
+            const done = stepApproachPath(dt, sk.data.approachPath, sk.data.approachGoal, 1.0, true, 0.55, true);
             if (done === 'blocked') {
               finishActiveSkill('failed', state.blockedReason || 'blocked');
               break;
@@ -1911,24 +2120,34 @@ export function createSkillExecutor({
           break;
         }
         if (sk.phase === 'approach') {
-          const done = stepApproachPath(dt, sk.data.approachPath, sk.data.approachGoal, 1.0, true, 0.55);
+          const distToObj0 = Math.hypot(objNow.position.x - state.position.x, objNow.position.z - state.position.z);
+          const contactRange0 = Math.max(0.9, (objNow.halfExtents?.x ?? 0.3) + (objNow.halfExtents?.z ?? 0.3) + 0.65);
+          const done = stepApproachPath(dt, sk.data.approachPath, sk.data.approachGoal, 1.05, true, 0.45, true);
           if (done === 'blocked') {
             finishActiveSkill('failed', state.blockedReason || 'blocked');
             break;
           }
           const dStand = Math.hypot(sk.data.approachGoal.x - state.position.x, sk.data.approachGoal.z - state.position.z);
-          if (done === true || dStand < 0.7) {
+          if (done === true || dStand < 0.42 || distToObj0 <= contactRange0) {
             sk.phase = 'push';
             sk.phaseTime = 0;
+            sk.pushContactTime = 0;
+            sk.didBreakawayImpulse = false;
           }
         } else {
           sk.phaseTime += dt;
           const toObjH = Math.atan2(-(objNow.position.z - state.position.z), objNow.position.x - state.position.x);
           const errH = wrapAngle(toObjH - state.heading);
-          const u = smoothstep(0, 0.25, sk.phaseTime);
+          const distToObj = Math.hypot(objNow.position.x - state.position.x, objNow.position.z - state.position.z);
+          const contactRange = Math.max(0.95, (objNow.halfExtents?.x ?? 0.3) + (objNow.halfExtents?.z ?? 0.3) + 0.72);
+          const inRange = distToObj <= contactRange && Math.abs(errH) < 0.6;
+          if (inRange) {
+            sk.pushContactTime = (sk.pushContactTime || 0) + dt;
+          }
+          const u = smoothstep(0, 0.25, sk.pushContactTime || 0);
           controller.setCommand({
-            speed: Math.abs(errH) < 0.55 ? 0.95 : 0,
-            turnRate: clamp(errH * 3.5, -1.7, 1.7),
+            speed: Math.abs(errH) < 0.6 ? (distToObj > contactRange * 0.65 ? 1.0 : 0.75) : 0,
+            turnRate: clamp(errH * 3.8, -1.8, 1.8),
             stop: false,
           });
           controller.setPostureOverlay({
@@ -1944,11 +2163,11 @@ export function createSkillExecutor({
             },
           });
 
-          const distToObj = Math.hypot(objNow.position.x - state.position.x, objNow.position.z - state.position.z);
-          const contactRange = Math.max(0.85, (objNow.halfExtents?.x ?? 0.3) + (objNow.halfExtents?.z ?? 0.3) + 0.65);
-          if (physics && distToObj <= contactRange && sk.phaseTime >= 0.18 && sk.phaseTime <= 1.2) {
-            // Physical push force via hands/KCC contact (~120 N impulse rate -> moves <=40kg objects solidly, heavy 250kg+ barely move)
-            const impMag = 140 * dt;
+          const ct = sk.pushContactTime || 0;
+          if (physics && inRange && ct >= 0.12 && ct <= 1.25) {
+            // Physical push force via hands/KCC contact (~190 N sustained + crisp breakaway shove against static friction)
+            const impMag = (sk.didBreakawayImpulse ? 190 : 520) * dt;
+            sk.didBreakawayImpulse = true;
             physics.applyImpulse(objNow.id, {
               x: sk.data.pushDir.x * impMag,
               y: impMag * 0.08,
@@ -1956,7 +2175,7 @@ export function createSkillExecutor({
             }, true);
           }
 
-          if (sk.phaseTime >= 1.35) {
+          if (ct >= 1.35 || sk.phaseTime >= 4.0) {
             const after = getDynamicObjectById(objNow.id) || objNow;
             const disp = Math.hypot(after.position.x - sk.data.startObjPos.x, after.position.z - sk.data.startObjPos.z);
             const isHeavy = (objNow.massKg ?? 0) >= 120 || (Array.isArray(objNow.affordances) && objNow.affordances.includes('heavy'));
@@ -1987,7 +2206,7 @@ export function createSkillExecutor({
           break;
         }
         if (sk.phase === 'approach') {
-          const done = stepApproachPath(dt, sk.data.approachPath, sk.data.approachGoal, 1.0, true, 0.55);
+          const done = stepApproachPath(dt, sk.data.approachPath, sk.data.approachGoal, 1.0, true, 0.55, true);
           if (done === 'blocked') {
             finishActiveSkill('failed', state.blockedReason || 'blocked');
             break;
@@ -2010,6 +2229,9 @@ export function createSkillExecutor({
             sk.phaseTime = 0;
             sk.sitStartX = state.position.x;
             sk.sitStartZ = state.position.z;
+            if (physics?.setCreatureCollision) {
+              physics.setCreatureCollision(objNow.id, false);
+            }
           }
         } else {
           sk.phaseTime += dt;
@@ -2093,7 +2315,7 @@ export function createSkillExecutor({
           break;
         }
         if (sk.phase === 'approach') {
-          const done = stepApproachPath(dt, sk.data.approachPath, sk.data.approachGoal, 1.0, true, 0.6);
+          const done = stepApproachPath(dt, sk.data.approachPath, sk.data.approachGoal, 1.0, true, 0.6, true);
           if (done === 'blocked') {
             finishActiveSkill('failed', state.blockedReason || 'blocked');
             break;
@@ -2105,6 +2327,9 @@ export function createSkillExecutor({
             sk.climbStartX = state.position.x;
             sk.climbStartZ = state.position.z;
             sk.climbStartGroundH = terrain.sampleHeight(state.position.x, state.position.z);
+            if (physics?.setCreatureCollision) {
+              physics.setCreatureCollision(objNow.id, false);
+            }
           }
         } else {
           sk.phaseTime += dt;
@@ -2192,7 +2417,7 @@ export function createSkillExecutor({
             sk.phase = 'swing';
             sk.phaseTime = 0;
           } else {
-            const done = stepApproachPath(dt, sk.data.approachPath, sk.data.approachGoal, 1.0, true, 0.7);
+            const done = stepApproachPath(dt, sk.data.approachPath, sk.data.approachGoal, 1.0, true, 0.7, true);
             if (done === 'blocked') {
               finishActiveSkill('failed', state.blockedReason || 'blocked');
               break;
@@ -2295,6 +2520,211 @@ export function createSkillExecutor({
         break;
       }
 
+      case 'build_structure': {
+        const d = sk.data;
+        const dur = d.buildDur || 1.35;
+        const tgtX = d.layout ? d.layout.anchor.x : d.targetX;
+        const tgtZ = d.layout ? d.layout.anchor.z : d.targetZ;
+        const targetH = Math.atan2(-(tgtZ - state.position.z), tgtX - state.position.x);
+        const errH = wrapAngle(targetH - state.heading);
+        controller.setCommand({
+          speed: 0,
+          turnRate: Math.abs(errH) > 0.1 ? clamp(errH * 3.5, -1.8, 1.8) : 0,
+          stop: state.speed > 0.05,
+        });
+        const u = clamp(sk.elapsed / dur, 0, 1);
+        const w = u < 0.18 ? smoothstep(0, 0.18, u) : (u > 0.85 ? 1 - smoothstep(0.85, 1.0, u) : 1);
+        const sweep = Math.sin(sk.elapsed * 5.2) * 0.24;
+        controller.setPostureOverlay({
+          upperJoints: {
+            T12_L1_FE: { value: -0.14, weight: w },
+            T1_head_neck_FE: { value: 0.12, weight: w },
+            shoulder_elv_r: { value: 1.38 + sweep * 0.25, weight: w },
+            shoulder_elv_l: { value: 1.38 - sweep * 0.25, weight: w },
+            elv_angle_r: { value: 1.05 + sweep, weight: w },
+            elv_angle_l: { value: 1.05 - sweep, weight: w },
+            elbow_flexion_r: { value: 0.42, weight: w },
+            elbow_flexion_l: { value: 0.42, weight: w },
+          },
+        });
+        if (!sk.didEmitHalo) {
+          sk.didEmitHalo = true;
+          emit('structure_materializing', {
+            kind: d.kind,
+            material: d.material || 'soil',
+            anchor: d.layout?.anchor || { x: tgtX, y: terrain.sampleHeight(tgtX, tgtZ), z: tgtZ },
+            radius: d.layout?.coverageRadius || 1.2,
+            durationS: dur,
+          });
+        }
+        // Only commit physically to Rapier + StructureManager when full build gesture completes!
+        // Interruption prior to completion leaves ZERO half-built orphan colliders.
+        if (!sk.didAct && sk.elapsed >= dur) {
+          sk.didAct = true;
+          if (d.kind === 'pit' || d.kind === 'berm') {
+            const editRes = d.kind === 'berm'
+              ? terrainEdits.addBerm({ x: d.targetX, z: d.targetZ })
+              : terrainEdits.addDig({ x: d.targetX, z: d.targetZ });
+            if (!editRes?.ok) {
+              finishActiveSkill('failed', editRes?.reason || 'terrain_edit_failed');
+            } else {
+              if (typeof onDigVisual === 'function') {
+                onDigVisual({
+                  x: editRes.edit.x,
+                  z: editRes.edit.z,
+                  radius: editRes.edit.radius,
+                  centerHeight: editRes.centerHeight,
+                  bounds: editRes.bounds,
+                  kind: d.kind,
+                });
+              }
+              finishActiveSkill('done', null, {
+                kind: d.kind,
+                x: editRes.edit.x,
+                z: editRes.edit.z,
+                centerHeight: Number(editRes.centerHeight.toFixed(3)),
+              });
+            }
+          } else {
+            const placeRes = structureManager.placeStructure(d.layout, {
+              owner: 'creature',
+              persistent: Boolean(d.persistent),
+            });
+            if (!placeRes?.ok) {
+              finishActiveSkill('failed', placeRes?.reason || 'place_failed');
+            } else {
+              const st = placeRes.structure;
+              finishActiveSkill('done', null, {
+                structureId: st.id,
+                kind: st.kind,
+                material: st.material,
+                matterCost: st.matterCost,
+                matterRemaining: structureManager.getMatterBudget(),
+                totalStrengthJ: st.totalStrengthJ,
+                reachableSpanM: d.validationCheck?.reachableSpanM ?? null,
+              });
+            }
+          }
+        }
+        break;
+      }
+
+      case 'fortify': {
+        const d = sk.data;
+        if (sk.phase === 'approach' && d.approachPath) {
+          const distT = Math.hypot(d.targetX - state.position.x, d.targetZ - state.position.z);
+          if (distT <= 2.6) {
+            sk.phase = 'work';
+            sk.phaseTime = 0;
+          } else {
+            const done = stepApproachPath(dt, d.approachPath, d.approachGoal, 1.1, true, 0.65);
+            if (done === 'blocked') {
+              finishActiveSkill('failed', state.blockedReason || 'blocked');
+              break;
+            }
+            if (done === true) {
+              sk.phase = 'work';
+              sk.phaseTime = 0;
+            }
+          }
+        } else {
+          if (sk.phase === 'approach') {
+            sk.phase = 'work';
+            sk.phaseTime = 0;
+          }
+          sk.phaseTime += dt;
+          controller.setCommand({ speed: 0, turnRate: 0, stop: state.speed > 0.05 });
+          const u = clamp(sk.phaseTime / 1.05, 0, 1);
+          const w = Math.sin(Math.PI * u);
+          controller.setPostureOverlay({
+            upperJoints: {
+              shoulder_elv_r: { value: 1.25, weight: w },
+              shoulder_elv_l: { value: 1.25, weight: w },
+              elbow_flexion_r: { value: 0.55, weight: w },
+              elbow_flexion_l: { value: 0.55, weight: w },
+            },
+          });
+          if (!sk.didAct && sk.phaseTime >= 1.05) {
+            sk.didAct = true;
+            const res = structureManager.fortifyStructure(d.structureId);
+            if (!res.ok) {
+              finishActiveSkill('failed', res.reason || 'fortify_failed');
+            } else {
+              finishActiveSkill('done', null, {
+                structureId: d.structureId,
+                repairedParts: res.repairedParts,
+                remainingStrengthJ: res.structure.remainingStrengthJ,
+              });
+            }
+          }
+        }
+        break;
+      }
+
+      case 'dismantle': {
+        const d = sk.data;
+        if (sk.phase === 'approach' && d.approachPath) {
+          const distT = Math.hypot(d.targetX - state.position.x, d.targetZ - state.position.z);
+          if (distT <= 3.2) {
+            sk.phase = 'work';
+            sk.phaseTime = 0;
+          } else {
+            const done = stepApproachPath(dt, d.approachPath, d.approachGoal, 1.1, true, 0.7);
+            if (done === 'blocked') {
+              finishActiveSkill('failed', state.blockedReason || 'blocked');
+              break;
+            }
+            if (done === true) {
+              sk.phase = 'work';
+              sk.phaseTime = 0;
+            }
+          }
+        } else {
+          if (sk.phase === 'approach') {
+            sk.phase = 'work';
+            sk.phaseTime = 0;
+          }
+          sk.phaseTime += dt;
+          controller.setCommand({ speed: 0, turnRate: 0, stop: state.speed > 0.05 });
+          const w = Math.sin(Math.PI * clamp(sk.phaseTime / 0.85, 0, 1));
+          controller.setPostureOverlay({
+            upperJoints: {
+              shoulder_elv_r: { value: 1.1, weight: w },
+              shoulder_elv_l: { value: 1.1, weight: w },
+            },
+          });
+          if (!sk.didAct && sk.phaseTime >= 0.85) {
+            sk.didAct = true;
+            const res = structureManager.dismantleStructure(d.structureId, 'creature');
+            if (!res.ok) {
+              finishActiveSkill('failed', res.reason || 'dismantle_failed');
+            } else {
+              finishActiveSkill('done', null, {
+                structureId: d.structureId,
+                refund: res.refund,
+              });
+            }
+          }
+        }
+        break;
+      }
+
+      case 'retreat_to': {
+        const d = sk.data;
+        const done = stepApproachPath(dt, d.path, { x: d.targetX, z: d.targetZ }, d.speed || 1.42, true, 0.65);
+        const rem = Math.hypot(d.targetX - state.position.x, d.targetZ - state.position.z);
+        if (done === 'blocked') {
+          finishActiveSkill('failed', state.blockedReason || 'blocked');
+        } else if (done === true || rem <= 0.65 || sk.elapsed >= 12.0) {
+          finishActiveSkill('done', null, {
+            target: d.label,
+            shelterId: d.shelterId,
+            remainingDistM: Number(rem.toFixed(2)),
+          });
+        }
+        break;
+      }
+
       default:
         finishActiveSkill('failed', 'unknown_active_skill');
         break;
@@ -2305,7 +2735,7 @@ export function createSkillExecutor({
     return a + (b - a) * t;
   }
 
-  function stepApproachPath(dt, path, finalGoal, speed = 1.0, allowScramble = true, arriveTol = 0.65) {
+  function stepApproachPath(dt, path, finalGoal, speed = 1.0, allowScramble = true, arriveTol = 0.65, ignoreDynamicNav = false) {
     const sk = activeSkill;
     const state = controller.getTelemetry();
     if (!path || path.length === 0) return true;
@@ -2324,14 +2754,24 @@ export function createSkillExecutor({
     if (state.blocked) {
       sk.blockedTimer += dt;
       if (sk.blockedTimer > 1.8) return 'blocked';
-      controller.setCommand({ speed: 0, turnRate: err >= 0 ? 1.5 : -1.5, stop: false, scramble: allowScramble });
+      controller.setCommand({
+        speed: 0,
+        turnRate: err >= 0 ? 1.5 : -1.5,
+        stop: false,
+        scramble: allowScramble,
+        ignoreDynamicNav,
+      });
       return false;
     }
-    sk.blockedTimer = 0;
+    if (state.speed > 0.1) {
+      sk.blockedTimer = 0;
+    } else {
+      sk.blockedTimer = Math.max(0, sk.blockedTimer - dt * 0.4);
+    }
     const turnRate = clamp(err * 2.8, -1.85, 1.85);
     const rem = Math.hypot(finalGoal.x - state.position.x, finalGoal.z - state.position.z);
     const desiredSpeed = Math.abs(err) > 0.45 ? 0 : clamp(speed * Math.cos(err) * Math.min(1, rem / 1.5 + 0.4), 0.4, speed);
-    controller.setCommand({ speed: desiredSpeed, turnRate, stop: false, scramble: allowScramble });
+    controller.setCommand({ speed: desiredSpeed, turnRate, stop: false, scramble: allowScramble, ignoreDynamicNav });
     return false;
   }
 
@@ -2394,6 +2834,9 @@ export function createSkillExecutor({
   }
 
   function reset() {
+    if (seatedTargetRef?.id && physics?.setCreatureCollision) {
+      physics.setCreatureCollision(seatedTargetRef.id, true);
+    }
     if (carriedObject) {
       releaseCarriedObject({ x: 0, y: 0, z: 0 }, 'reset');
     }
@@ -2406,6 +2849,69 @@ export function createSkillExecutor({
     lastInterruption = null;
   }
 
+  /**
+   * S1b Obstruction resolution when path or doorway is blocked:
+   * 1) push if light movable body nearby, 2) climb if climbable <= 0.9m,
+   * 3) dismantle if creature-owned blocking structure, 4) dig bypass if carrying shovel,
+   * 5) go around or note obstruction in memory.
+   */
+  function resolveObstruction(blockerInfo = null) {
+    const state = controller.getTelemetry();
+    const dynList = listDynamicObjects();
+    const nearbyDyn = dynList
+      .filter((o) => !o.isCarried && Math.hypot(o.position.x - state.position.x, o.position.z - state.position.z) <= 2.4)
+      .sort((a, b) => Math.hypot(a.position.x - state.position.x, a.position.z - state.position.z) - Math.hypot(b.position.x - state.position.x, b.position.z - state.position.z));
+
+    for (const obj of nearbyDyn) {
+      if ((obj.massKg ?? 999) <= 60) {
+        const perp = (Math.atan2(-(obj.position.z - state.position.z), obj.position.x - state.position.x) * 180) / Math.PI + 65;
+        const pushRes = startSkill('push', { object: obj.id, dir: perp });
+        if (pushRes.ok) {
+          return { action: 'push', objectId: obj.id, name: obj.name };
+        }
+      }
+      if (Array.isArray(obj.affordances) && obj.affordances.includes('climbable') && ((obj.halfExtents?.y ?? 0.5) * 2 <= 0.9)) {
+        const climbRes = startSkill('climb_onto', { object: obj.id });
+        if (climbRes.ok) {
+          return { action: 'climb_onto', objectId: obj.id, name: obj.name };
+        }
+      }
+    }
+
+    if (structureManager) {
+      const nearestStruct = structureManager.resolveStructureRef(null, state.position);
+      if (
+        nearestStruct &&
+        nearestStruct.owner === 'creature' &&
+        Math.hypot(nearestStruct.anchor.x - state.position.x, nearestStruct.anchor.z - state.position.z) <= 3.0
+      ) {
+        const disRes = startSkill('dismantle', { structure: nearestStruct.id });
+        if (disRes.ok) {
+          return { action: 'dismantle', structureId: nearestStruct.id };
+        }
+      }
+    }
+
+    if (carriedObject && Array.isArray(carriedObject.affordances) && carriedObject.affordances.includes('tool_dig')) {
+      const sideHeading = state.heading + Math.PI * 0.35;
+      const digRes = startSkill('use_tool', {
+        tool: 'dig',
+        x: state.position.x + Math.cos(sideHeading) * 1.15,
+        z: state.position.z - Math.sin(sideHeading) * 1.15,
+      });
+      if (digRes.ok) {
+        return { action: 'dig_bypass' };
+      }
+    }
+
+    const note = blockerInfo?.note || (nearbyDyn[0] ? `Heavy obstacle (${nearbyDyn[0].name}, ${Math.round(nearbyDyn[0].massKg)}kg) blocking path` : 'Path obstructed');
+    if (learningController?.updateObstruction) {
+      learningController.updateObstruction(3.5, true, note);
+    }
+    emit('obstruction_noted', { note, blocker: nearbyDyn[0]?.id || null });
+    return { action: 'noted', note };
+  }
+
   return {
     SKILL_CATALOG,
     prepareSkill,
@@ -2413,6 +2919,7 @@ export function createSkillExecutor({
     setPlan,
     interruptActive,
     triggerAttentionCue,
+    resolveObstruction,
     syncCarriedBody,
     releaseCarriedObject,
     getCarriedObject: () => (carriedObject ? { ...carriedObject } : null),

@@ -417,7 +417,7 @@ export function createNavigation(terrain, obstacles = [], options = {}) {
     return cellType === CELL_WALKABLE || (allowScramble && cellType === CELL_SCRAMBLE);
   }
 
-  function isPointStrictlyWalkable(x, z, allowScramble = false) {
+  function isPointStrictlyWalkable(x, z, allowScramble = false, opts = {}) {
     if (!inBoundsWorld(x, z)) return false;
     if (terrain.sampleHeight(x, z) < waterThreshold) return false;
     const limitDeg = allowScramble ? maxScrambleSlopeDeg : maxSlopeDeg;
@@ -431,9 +431,11 @@ export function createNavigation(terrain, obstacles = [], options = {}) {
         return false;
       }
     }
-    for (let i = 0; i < dynamicObstacles.length; i++) {
-      if (pointInsideDynamicObstacle(x, z, dynamicObstacles[i], 0)) {
-        return false;
+    if (!opts.ignoreDynamic) {
+      for (let i = 0; i < dynamicObstacles.length; i++) {
+        if (pointInsideDynamicObstacle(x, z, dynamicObstacles[i], 0)) {
+          return false;
+        }
       }
     }
     return true;
@@ -448,10 +450,12 @@ export function createNavigation(terrain, obstacles = [], options = {}) {
 
   function isTraversable(x, z, opts = {}) {
     const allowScramble = Boolean(opts.allowScramble);
+    const ignoreDynamic = Boolean(opts.ignoreDynamic);
     const cell = worldToGrid(x, z);
     if (!cell) return false;
-    if (!isCellTraversable(grid[cell.idx], allowScramble)) return false;
-    return isPointStrictlyWalkable(x, z, allowScramble);
+    const activeGrid = ignoreDynamic ? staticGrid : grid;
+    if (!isCellTraversable(activeGrid[cell.idx], allowScramble)) return false;
+    return isPointStrictlyWalkable(x, z, allowScramble, { ignoreDynamic });
   }
 
   function getCellType(x, z) {
@@ -468,10 +472,12 @@ export function createNavigation(terrain, obstacles = [], options = {}) {
 
   function hasLineOfWalk(a, b, opts = {}) {
     const allowScramble = Boolean(opts.allowScramble);
+    const ignoreDynamic = Boolean(opts.ignoreDynamic);
+    const activeGrid = ignoreDynamic ? staticGrid : grid;
     const dx = b.x - a.x;
     const dz = b.z - a.z;
     const dist = Math.hypot(dx, dz);
-    if (dist < 1e-5) return isTraversable(a.x, a.z, { allowScramble });
+    if (dist < 1e-5) return isTraversable(a.x, a.z, { allowScramble, ignoreDynamic });
 
     // 1. Exact supercover grid traversal: every grid cell touched by segment a->b must be traversable
     const gx0 = (a.x + halfWorld) / cellSize;
@@ -486,7 +492,7 @@ export function createNavigation(terrain, obstacles = [], options = {}) {
 
     if (ix < 0 || ix >= cols || iz < 0 || iz >= rows) return false;
     if (endIx < 0 || endIx >= cols || endIz < 0 || endIz >= rows) return false;
-    if (!isCellTraversable(grid[iz * cols + ix], allowScramble)) return false;
+    if (!isCellTraversable(activeGrid[iz * cols + ix], allowScramble)) return false;
 
     const gdx = gx1 - gx0;
     const gdz = gz1 - gz0;
@@ -524,8 +530,8 @@ export function createNavigation(terrain, obstacles = [], options = {}) {
           return false;
         }
         if (
-          !isCellTraversable(grid[n1z * cols + n1x], allowScramble) ||
-          !isCellTraversable(grid[n2z * cols + n2x], allowScramble)
+          !isCellTraversable(activeGrid[n1z * cols + n1x], allowScramble) ||
+          !isCellTraversable(activeGrid[n2z * cols + n2x], allowScramble)
         ) {
           return false;
         }
@@ -542,7 +548,7 @@ export function createNavigation(terrain, obstacles = [], options = {}) {
       }
 
       if (ix < 0 || ix >= cols || iz < 0 || iz >= rows) return false;
-      if (!isCellTraversable(grid[iz * cols + ix], allowScramble)) return false;
+      if (!isCellTraversable(activeGrid[iz * cols + ix], allowScramble)) return false;
     }
 
     // 2. Dense continuous walkability check along segment
@@ -552,7 +558,7 @@ export function createNavigation(terrain, obstacles = [], options = {}) {
       const t = s / steps;
       const px = a.x + dx * t;
       const pz = a.z + dz * t;
-      if (!isTraversable(px, pz, { allowScramble })) {
+      if (!isTraversable(px, pz, { allowScramble, ignoreDynamic })) {
         return false;
       }
     }
@@ -588,7 +594,9 @@ export function createNavigation(terrain, obstacles = [], options = {}) {
   function findPath(start, goal, pathOptions = {}) {
     if (!start || !goal) return null;
     const allowScramble = Boolean(pathOptions.allowScramble);
-    if (!isTraversable(start.x, start.z, { allowScramble }) || !isTraversable(goal.x, goal.z, { allowScramble })) {
+    const ignoreDynamic = Boolean(pathOptions.ignoreDynamic);
+    const activeGrid = ignoreDynamic ? staticGrid : grid;
+    if (!isTraversable(start.x, start.z, { allowScramble, ignoreDynamic }) || !isTraversable(goal.x, goal.z, { allowScramble, ignoreDynamic })) {
       return null;
     }
 
@@ -601,7 +609,7 @@ export function createNavigation(terrain, obstacles = [], options = {}) {
         { x: start.x, z: start.z },
         { x: goal.x, z: goal.z },
       ];
-      return hasLineOfWalk(direct[0], direct[1], { allowScramble }) ? direct : null;
+      return hasLineOfWalk(direct[0], direct[1], { allowScramble, ignoreDynamic }) ? direct : null;
     }
 
     const slopeWeight = pathOptions.slopeWeight ?? 2.6;
@@ -638,18 +646,18 @@ export function createNavigation(terrain, obstacles = [], options = {}) {
         if (nx < 0 || nx >= cols || nz < 0 || nz >= rows) continue;
 
         const nIdx = nz * cols + nx;
-        if (closed[nIdx] || !isCellTraversable(grid[nIdx], allowScramble)) continue;
+        if (closed[nIdx] || !isCellTraversable(activeGrid[nIdx], allowScramble)) continue;
 
         // Prevent diagonal corner cutting across unwalkable cardinal neighbours
         if (nb.dx !== 0 && nb.dz !== 0) {
           const adj1 = cz * cols + nx;
           const adj2 = nz * cols + cx;
-          if (!isCellTraversable(grid[adj1], allowScramble) || !isCellTraversable(grid[adj2], allowScramble)) {
+          if (!isCellTraversable(activeGrid[adj1], allowScramble) || !isCellTraversable(activeGrid[adj2], allowScramble)) {
             continue;
           }
         }
 
-        const isScrambleCell = grid[nIdx] === CELL_SCRAMBLE;
+        const isScrambleCell = activeGrid[nIdx] === CELL_SCRAMBLE;
         const slopeNorm = Math.min(1.4, cellSlopes[nIdx] / maxSlopeDeg);
         const slopePenalty = 1.0 + slopeWeight * slopeNorm * slopeNorm;
         const stepMult = isScrambleCell ? Math.max(slopePenalty, scramblePenalty) : slopePenalty;
@@ -684,7 +692,7 @@ export function createNavigation(terrain, obstacles = [], options = {}) {
     }
     rawWaypoints.push({ x: goal.x, z: goal.z });
 
-    const finalPath = smooth ? smoothPath(rawWaypoints, { allowScramble }) : rawWaypoints;
+    const finalPath = smooth ? smoothPath(rawWaypoints, { allowScramble, ignoreDynamic }) : rawWaypoints;
 
     // Guarantee exact endpoints and clean segments
     if (finalPath.length === 1) {
@@ -695,7 +703,9 @@ export function createNavigation(terrain, obstacles = [], options = {}) {
 
   function findNearestWalkable(x, z, maxRadiusMeters = 32, opts = {}) {
     const allowScramble = Boolean(opts.allowScramble);
-    if (isTraversable(x, z, { allowScramble })) return { x, z };
+    const ignoreDynamic = Boolean(opts.ignoreDynamic);
+    const activeGrid = ignoreDynamic ? staticGrid : grid;
+    if (isTraversable(x, z, { allowScramble, ignoreDynamic })) return { x, z };
     const origin = worldToGrid(x, z);
     const ox = origin ? origin.ix : Math.floor(cols / 2);
     const oz = origin ? origin.iz : Math.floor(rows / 2);
@@ -711,9 +721,9 @@ export function createNavigation(terrain, obstacles = [], options = {}) {
           const iz = oz + dz;
           if (ix < 0 || ix >= cols || iz < 0 || iz >= rows) continue;
           const idx = iz * cols + ix;
-          if (!isCellTraversable(grid[idx], allowScramble)) continue;
+          if (!isCellTraversable(activeGrid[idx], allowScramble)) continue;
           const pt = gridToWorld(ix, iz);
-          if (!isPointStrictlyWalkable(pt.x, pt.z, allowScramble)) continue;
+          if (!isPointStrictlyWalkable(pt.x, pt.z, allowScramble, { ignoreDynamic })) continue;
           const dSq = (pt.x - x) * (pt.x - x) + (pt.z - z) * (pt.z - z);
           if (dSq < bestDistSq) {
             bestDistSq = dSq;

@@ -3,13 +3,16 @@
 
 import {
   ARCHETYPES,
+  CREATURE_MAX_OWNED_OBJECTS,
+  DEFAULT_TELEGRAPH_S,
   cloneArchetypeSpec,
   validateAndClampObjectSpec,
 } from './spec.js';
 import { buildColliderPartsFromSpec } from './colliders.js';
+import { createRng, hashSeed } from '../noise.js';
 
 export const MATERIALIZE_DURATION_S = 1.2;
-export const DROP_SHIMMER_DURATION_S = 0.6;
+export const DROP_SHIMMER_DURATION_S = DEFAULT_TELEGRAPH_S;
 export const DISSOLVE_OUT_DURATION_S = 0.8;
 
 const MOCK_COMPOSED_OBJECTS = {
@@ -79,12 +82,22 @@ export function getMockObjectSpecForText(rawText) {
     }));
     spec.physics.mass_kg = Math.max(0.05, Number((spec.physics.mass_kg * 0.4).toFixed(2)));
   }
-  if (low.includes('drop') || low.includes('sky') || low.includes('fall')) {
+  if (low.includes('throw') || low.includes('toss') || low.includes('hurl')) {
+    spec.spawn.mode = 'throw';
+    spec.spawn.aim = low.includes('offset') || low.includes('near') ? 'offset' : 'creature';
+    spec.spawn.speed_mps = low.includes('fast') ? 22 : 16;
+    spec.spawn.spread_deg = low.includes('accurate') ? 0.5 : 2.5;
+    spec.spawn.distance_m = Math.max(7.5, Math.min(10, spec.spawn.distance_m || 9));
+    spec.spawn.height_m = Math.max(1.8, Math.min(4.0, spec.spawn.height_m || 2.4));
+  } else if (low.includes('drop') || low.includes('sky') || low.includes('fall')) {
     spec.spawn.mode = 'drop';
     if (low.includes('sky') || low.includes('40')) spec.spawn.height_m = 40;
     else if (!spec.spawn.height_m || spec.spawn.height_m < 4) spec.spawn.height_m = 18;
   } else if (low.includes('materialize') || low.includes('appear') || low.includes('here is')) {
     spec.spawn.mode = 'materialize';
+  }
+  if (low.includes('no warning') || low.includes('telegraph 0') || low.includes('sudden')) {
+    spec.spawn.telegraph_s = 0;
   }
   if (low.includes('hand')) {
     spec.spawn.mode = 'in_hand';
@@ -112,6 +125,7 @@ export function createObjectSpawner({
   const activeRecords = new Map(); // id -> record
   const pendingRecords = new Map(); // id -> pending shimmer/materialize/dissolve record
   const knownObjects = objectsList;
+  const rng = createRng(hashSeed(`${seed}:spawner`));
 
   function emit(ev) {
     if (typeof onEvent === 'function') {
@@ -166,25 +180,48 @@ export function createObjectSpawner({
     return { x: tx, y: ty, z: tz, groundH };
   }
 
-  function findEvictableOldestId(preferDissolving = false) {
+  function findEvictableOldestId(preferDissolving = false, ownerFilter = null) {
     if (preferDissolving) {
       for (const [id, rec] of activeRecords.entries()) {
-        if (rec.dissolving) return id;
+        if (rec.dissolving && (!ownerFilter || rec.owner === ownerFilter)) return id;
       }
     }
     for (const [id, rec] of activeRecords.entries()) {
-      if (!rec.dissolving && !rec.protected) return id;
+      if (!rec.dissolving && !rec.protected && (!ownerFilter || rec.owner === ownerFilter)) return id;
     }
     for (const [id, rec] of activeRecords.entries()) {
-      if (!rec.protected) return id;
+      if (!rec.protected && (!ownerFilter || rec.owner === ownerFilter)) return id;
     }
+    if (ownerFilter) return null;
     return activeRecords.keys().next().value || null;
+  }
+
+  function countOwnerObjects(ownerName) {
+    let count = 0;
+    for (const r of pendingRecords.values()) {
+      if (r.owner === ownerName) count++;
+    }
+    for (const r of activeRecords.values()) {
+      if (r.owner === ownerName && !r.dissolving) count++;
+    }
+    return count;
   }
 
   function activatePhysicsForPending(pending) {
     if (!physicsWorld) return null;
+    if (pending.owner === 'creature') {
+      let cCount = 0;
+      for (const r of activeRecords.values()) {
+        if (r.owner === 'creature' && !r.dissolving) cCount++;
+      }
+      if (cCount >= CREATURE_MAX_OWNED_OBJECTS) {
+        const evictCreatureId = findEvictableOldestId(true, 'creature');
+        if (evictCreatureId) removeImmediately(evictCreatureId, 'creature_cap_evict');
+      }
+    }
     while (activeRecords.size >= 40) {
-      const evictId = findEvictableOldestId(true);
+      const evictId = findEvictableOldestId(true, pending.owner === 'debris' ? 'debris' : null)
+        || findEvictableOldestId(true);
       if (!evictId) break;
       removeImmediately(evictId, 'cap_evict');
     }
@@ -290,7 +327,7 @@ export function createObjectSpawner({
     const spec = validation.spec;
     const colliderInfo = buildColliderPartsFromSpec(spec);
     const id = options.id || `obj-${seq++}`;
-    const owner = options.owner || 'overseer';
+    const owner = options.owner || spec.owner || 'overseer';
 
     let mode = spec.spawn.mode;
     let overridePos = options.overridePos || null;
@@ -309,32 +346,67 @@ export function createObjectSpawner({
       ? spec.spawn.telegraph_s
       : (mode === 'drop' || mode === 'throw' ? DROP_SHIMMER_DURATION_S : 0);
 
-    // Compute throw velocity if mode === 'throw'
+    // Compute throw velocity + ballistic gravity compensation + seeded spread_deg when mode === 'throw'
     let linvel = null;
+    let throwTarget = null;
     if (mode === 'throw') {
-      const ct = getCreatureState ? getCreatureState() : { position: { x: 0, y: 0, z: 0 } };
+      const ct = getCreatureState ? getCreatureState() : { position: { x: 0, y: 0, z: 0 }, heading: 0 };
       const spd = spec.spawn.speed_mps || 14;
-      const aimOff = spec.spawn.aim === 'offset' ? 2.8 : 0;
-      const dx = (ct.position?.x ?? 0) + aimOff - worldPos.x;
-      const dy = ((ct.position?.y ?? worldPos.groundH + 1.0)) - worldPos.y;
-      const dz = (ct.position?.z ?? 0) - worldPos.z;
-      const len = Math.hypot(dx, dy, dz) || 1;
-      linvel = { x: (dx / len) * spd, y: (dy / len) * spd + 1.2, z: (dz / len) * spd };
+      const aimOff = spec.spawn.aim === 'offset' ? 2.6 : 0;
+      const perpAngle = (ct.heading ?? 0) + Math.PI * 0.5;
+      const aimX = (ct.position?.x ?? 0) + Math.cos(perpAngle) * aimOff;
+      const aimZ = (ct.position?.z ?? 0) - Math.sin(perpAngle) * aimOff;
+      const aimGround = heightAccess ? heightAccess.getHeight(aimX, aimZ) : (ct.position?.y ?? worldPos.groundH);
+      const aimY = Math.max(aimGround + 0.85, ct.position?.y ?? aimGround + 0.85);
+      const dx = aimX - worldPos.x;
+      const dy = aimY - worldPos.y;
+      const dz = aimZ - worldPos.z;
+      const horizD = Math.hypot(dx, dz) || 1;
+      const spreadRad = ((spec.spawn.spread_deg ?? 2) * Math.PI) / 180;
+      const yawJitter = (rng() * 2 - 1) * spreadRad;
+      const pitchJitter = (rng() * 2 - 1) * spreadRad * 0.5;
+      const baseYaw = Math.atan2(dz, dx) + yawJitter;
+      const flightT = Math.max(0.12, horizD / spd);
+      const vyNeeded = dy / flightT + 0.5 * 9.81 * flightT + Math.sin(pitchJitter) * spd;
+      const horizSpeed = Math.max(3.5, Math.sqrt(Math.max(4, spd * spd - Math.min(vyNeeded * vyNeeded * 0.2, spd * spd * 0.45))));
+      linvel = {
+        x: Math.cos(baseYaw) * horizSpeed,
+        y: Math.min(spd * 0.9, vyNeeded),
+        z: Math.sin(baseYaw) * horizSpeed,
+      };
+      throwTarget = { x: aimX, y: aimY, z: aimZ, flightT };
     }
 
-    // Begin dissolve-out on oldest non-dissolving record when at or over 40-body capacity
+    // Separate creature 20-cap vs world 40-cap
+    if (owner === 'creature') {
+      if (countOwnerObjects('creature') >= CREATURE_MAX_OWNED_OBJECTS) {
+        const oldestCreatureId = findEvictableOldestId(false, 'creature');
+        if (oldestCreatureId) {
+          beginDissolveOut(oldestCreatureId, 'creature_cap_evict');
+        } else {
+          return { ok: false, id: null, reason: 'creature_object_cap_reached' };
+        }
+      }
+    }
+
     let nonDissolvingCount = pendingRecords.size;
     for (const r of activeRecords.values()) {
       if (!r.dissolving) nonDissolvingCount++;
     }
     if (nonDissolvingCount >= 40) {
-      const oldestKey = findEvictableOldestId(false);
+      const oldestKey = findEvictableOldestId(false, owner === 'debris' ? 'debris' : null)
+        || findEvictableOldestId(false);
       if (oldestKey) {
         beginDissolveOut(oldestKey, 'cap_evict');
       }
     }
 
-    if (immediatePhysics || (mode === 'drop' && shimmerDuration <= 0)) {
+    const halfY = colliderInfo.bounds.halfExtents[1] || 0.3;
+    const predictedImpact = mode === 'drop'
+      ? { x: worldPos.x, y: worldPos.groundH, z: worldPos.z, radius: Math.max(colliderInfo.bounds.halfExtents[0], colliderInfo.bounds.halfExtents[2]) }
+      : (throwTarget ? { x: throwTarget.x, y: throwTarget.y - 0.85, z: throwTarget.z, radius: Math.max(colliderInfo.bounds.halfExtents[0], colliderInfo.bounds.halfExtents[2]) } : null);
+
+    if (immediatePhysics || ((mode === 'drop' || mode === 'throw') && shimmerDuration <= 0)) {
       const pending = {
         id,
         spec,
@@ -343,11 +415,14 @@ export function createObjectSpawner({
         mode,
         owner,
         linvel,
+        throwTarget,
+        predictedImpact,
+        halfY,
         contactForceEvents: options.contactForceEvents,
         protected: options.protected,
       };
       const spawnedId = activatePhysicsForPending(pending);
-      return { ok: Boolean(spawnedId), id: spawnedId, spec, validation, worldPos, colliderInfo };
+      return { ok: Boolean(spawnedId), id: spawnedId, spec, validation, worldPos, colliderInfo, predictedImpact };
     }
 
     const duration = mode === 'materialize' ? MATERIALIZE_DURATION_S : Math.max(0.05, shimmerDuration);
@@ -359,6 +434,9 @@ export function createObjectSpawner({
       mode,
       owner,
       linvel,
+      throwTarget,
+      predictedImpact,
+      halfY,
       elapsedS: 0,
       durationS: duration,
       contactForceEvents: options.contactForceEvents,
@@ -372,19 +450,24 @@ export function createObjectSpawner({
         mode,
         position: worldPos,
         durationS: duration,
+        predictedImpact,
       });
     }
     emit({
       type: 'object_spawning',
       id,
       name: spec.name,
+      archetype: spec.archetype || null,
       mode,
       durationS: duration,
+      telegraph_s: duration,
       position: { ...worldPos },
+      predictedImpact,
+      mass_kg: colliderInfo.mass_kg,
       owner,
     });
 
-    return { ok: true, id, pending: true, spec, validation, worldPos, colliderInfo };
+    return { ok: true, id, pending: true, spec, validation, worldPos, colliderInfo, predictedImpact };
   }
 
   async function spawnFromText(text, options = {}) {
@@ -531,6 +614,75 @@ export function createObjectSpawner({
     }
   }
 
+  /**
+   * Expose pending drop/throw objects during their telegraph_s warning window
+   * so reactions, S1 learning, and threat debug overlays see predicted arrival before physics spawn.
+   */
+  function getPendingThreats(targetPos, maxRangeM = 16, opts = {}) {
+    if (!targetPos || pendingRecords.size === 0) return [];
+    const tx = targetPos.x ?? 0;
+    const tz = targetPos.z ?? 0;
+    const heading = opts.heading ?? 0;
+    const out = [];
+    for (const p of pendingRecords.values()) {
+      if (p.mode !== 'drop' && p.mode !== 'throw') continue;
+      if (p.owner === 'creature') continue;
+      const remTele = Math.max(0, p.durationS - p.elapsedS);
+      const imp = p.predictedImpact || { x: p.position.x, y: p.position.groundH, z: p.position.z, radius: 0.5 };
+      const dist = Math.hypot(p.position.x - tx, p.position.z - tz);
+      const impDist = Math.hypot(imp.x - tx, imp.z - tz);
+      if (dist > maxRangeM && impDist > maxRangeM) continue;
+
+      let flightT = 1.0;
+      let energyJ = 100;
+      const m = p.colliderInfo?.mass_kg || 50;
+      if (p.mode === 'drop') {
+        const dropH = Math.max(0.4, p.position.y - (p.halfY || 0.3) - p.position.groundH);
+        flightT = Math.sqrt((2 * dropH) / 9.81);
+        const vImp = Math.sqrt(2 * 9.81 * dropH);
+        energyJ = 0.5 * m * vImp * vImp;
+      } else if (p.linvel) {
+        flightT = p.throwTarget?.flightT || Math.max(0.25, dist / Math.max(5, Math.hypot(p.linvel.x, p.linvel.z)));
+        const vyImp = p.linvel.y - 9.81 * flightT;
+        const vSq = p.linvel.x * p.linvel.x + vyImp * vyImp + p.linvel.z * p.linvel.z;
+        energyJ = 0.5 * m * vSq;
+      }
+
+      const bearingRad = Math.atan2(-(p.position.z - tz), p.position.x - tx);
+      const bearingDeg = (bearingRad * 180) / Math.PI;
+      let relRad = (bearingRad - heading) % (Math.PI * 2);
+      if (relRad > Math.PI) relRad -= Math.PI * 2;
+      if (relRad < -Math.PI) relRad += Math.PI * 2;
+
+      out.push({
+        id: p.id,
+        archetype: p.spec.archetype || p.spec.name,
+        mode: p.mode,
+        telegraphing: true,
+        telegraphRemainingS: Number(remTele.toFixed(2)),
+        timeToImpact: Number((remTele + flightT).toFixed(2)),
+        bearing: Number(bearingDeg.toFixed(1)),
+        bearingRad: Number(bearingRad.toFixed(3)),
+        relBearingDeg: Number(((relRad * 180) / Math.PI).toFixed(1)),
+        energy: Number(energyJ.toFixed(1)),
+        mass_kg: Number(m.toFixed(2)),
+        speed: p.mode === 'throw' && p.linvel ? Number(Math.hypot(p.linvel.x, p.linvel.y, p.linvel.z).toFixed(2)) : 0,
+        distanceM: Number(dist.toFixed(2)),
+        impactDistM: Number(impDist.toFixed(2)),
+        impactPos: {
+          x: Number(imp.x.toFixed(2)),
+          y: Number((imp.y ?? p.position.groundH).toFixed(2)),
+          z: Number(imp.z.toFixed(2)),
+        },
+        impactRadius: Number((imp.radius ?? 0.5).toFixed(2)),
+        originPos: { x: p.position.x, y: p.position.y, z: p.position.z },
+        velocity: p.linvel ? { ...p.linvel } : { x: 0, y: -Math.sqrt(2 * 9.81 * Math.max(0.4, p.position.y - p.position.groundH)), z: 0 },
+      });
+    }
+    out.sort((a, b) => a.timeToImpact - b.timeToImpact);
+    return out;
+  }
+
   function reset() {
     for (const id of Array.from(pendingRecords.keys())) {
       if (onVisualRemove) onVisualRemove(id, 'reset');
@@ -551,6 +703,8 @@ export function createObjectSpawner({
     reset,
     getActiveIds: () => Array.from(activeRecords.keys()),
     getPendingIds: () => Array.from(pendingRecords.keys()),
+    getCreatureObjectCount: () => countOwnerObjects('creature'),
+    getPendingThreats,
     getRecord: (id) => activeRecords.get(id) || pendingRecords.get(id) || null,
     getLastSpecRecord: () => lastSpecRecord,
     getArchetypes: () => ({ ...ARCHETYPES }),

@@ -69,8 +69,13 @@ function eulerRadToQuat(x = 0, y = 0, z = 0) {
 function estimatePartVolumeAndBounds(part) {
   const shape = part.shape || 'box';
   const sz = part.size || [];
+  const he = part.halfExtents
+    ? (Array.isArray(part.halfExtents)
+      ? part.halfExtents
+      : [part.halfExtents.x, part.halfExtents.y, part.halfExtents.z])
+    : null;
   if (shape === 'sphere') {
-    const r = Math.max(0.03, part.radius ?? (sz[0] ? sz[0] * 0.5 : 0.35));
+    const r = Math.max(0.03, part.radius ?? he?.[0] ?? (sz[0] ? sz[0] * 0.5 : 0.35));
     return {
       volume: (4 / 3) * Math.PI * r * r * r,
       hx: r,
@@ -79,8 +84,8 @@ function estimatePartVolumeAndBounds(part) {
     };
   }
   if (shape === 'cylinder') {
-    const r = Math.max(0.02, part.radius ?? (sz[0] ? sz[0] * 0.5 : 0.3));
-    const h = Math.max(0.04, part.height ?? sz[1] ?? 0.8);
+    const r = Math.max(0.02, part.radius ?? he?.[0] ?? (sz[0] ? sz[0] * 0.5 : 0.3));
+    const h = Math.max(0.04, part.height ?? (he ? he[1] * 2 : undefined) ?? sz[1] ?? 0.8);
     return {
       volume: Math.PI * r * r * h,
       hx: r,
@@ -89,8 +94,8 @@ function estimatePartVolumeAndBounds(part) {
     };
   }
   if (shape === 'capsule') {
-    const r = Math.max(0.02, part.radius ?? (sz[0] ? sz[0] * 0.5 : 0.25));
-    const h = Math.max(0.04, part.height ?? sz[1] ?? 0.7);
+    const r = Math.max(0.02, part.radius ?? he?.[0] ?? (sz[0] ? sz[0] * 0.5 : 0.25));
+    const h = Math.max(0.04, part.height ?? (he ? he[1] * 2 : undefined) ?? sz[1] ?? 0.7);
     const cylH = Math.max(0, h - 2 * r);
     return {
       volume: Math.PI * r * r * cylH + (4 / 3) * Math.PI * r * r * r,
@@ -100,8 +105,8 @@ function estimatePartVolumeAndBounds(part) {
     };
   }
   if (shape === 'cone') {
-    const r = Math.max(0.02, part.radius ?? (sz[0] ? sz[0] * 0.5 : 0.3));
-    const h = Math.max(0.04, part.height ?? sz[1] ?? 0.6);
+    const r = Math.max(0.02, part.radius ?? he?.[0] ?? (sz[0] ? sz[0] * 0.5 : 0.3));
+    const h = Math.max(0.04, part.height ?? (he ? he[1] * 2 : undefined) ?? sz[1] ?? 0.6);
     return {
       volume: (1 / 3) * Math.PI * r * r * h,
       hx: r,
@@ -109,9 +114,9 @@ function estimatePartVolumeAndBounds(part) {
       hz: r,
     };
   }
-  const wx = Math.max(0.04, part.halfExtents ? part.halfExtents[0] * 2 : (sz[0] ?? 0.6));
-  const wy = Math.max(0.04, part.halfExtents ? part.halfExtents[1] * 2 : (sz[1] ?? 0.6));
-  const wz = Math.max(0.04, part.halfExtents ? part.halfExtents[2] * 2 : (sz[2] ?? 0.6));
+  const wx = Math.max(0.04, he ? he[0] * 2 : (sz[0] ?? 0.6));
+  const wy = Math.max(0.04, he ? he[1] * 2 : (sz[1] ?? 0.6));
+  const wz = Math.max(0.04, he ? he[2] * 2 : (sz[2] ?? 0.6));
   return {
     volume: wx * wy * wz,
     hx: wx * 0.5,
@@ -123,30 +128,35 @@ function estimatePartVolumeAndBounds(part) {
 function buildColliderDescFromPart(part, densityPerVolume, friction, restitution, frictionCombineRule) {
   const shape = part.shape || 'box';
   const sz = part.size || [];
+  const he = part.halfExtents
+    ? (Array.isArray(part.halfExtents)
+      ? part.halfExtents
+      : [part.halfExtents.x, part.halfExtents.y, part.halfExtents.z])
+    : null;
   let desc;
   if (shape === 'sphere') {
-    const r = Math.max(0.03, part.radius ?? (sz[0] ? sz[0] * 0.5 : 0.35));
+    const r = Math.max(0.03, part.radius ?? he?.[0] ?? (sz[0] ? sz[0] * 0.5 : 0.35));
     desc = RAPIER.ColliderDesc.ball(r);
   } else if (shape === 'cylinder') {
-    const r = Math.max(0.02, part.radius ?? (sz[0] ? sz[0] * 0.5 : 0.3));
-    const hh = Math.max(0.02, (part.height ?? sz[1] ?? 0.8) * 0.5);
+    const r = Math.max(0.02, part.radius ?? he?.[0] ?? (sz[0] ? sz[0] * 0.5 : 0.3));
+    const hh = Math.max(0.02, (part.height ?? (he ? he[1] * 2 : undefined) ?? sz[1] ?? 0.8) * 0.5);
     desc = RAPIER.ColliderDesc.cylinder(hh, r);
   } else if (shape === 'capsule') {
-    const r = Math.max(0.02, part.radius ?? (sz[0] ? sz[0] * 0.5 : 0.25));
-    const fullH = Math.max(2 * r + 0.02, part.height ?? sz[1] ?? 0.7);
+    const r = Math.max(0.02, part.radius ?? he?.[0] ?? (sz[0] ? sz[0] * 0.5 : 0.25));
+    const fullH = Math.max(2 * r + 0.02, part.height ?? (he ? he[1] * 2 : undefined) ?? sz[1] ?? 0.7);
     const hh = Math.max(0.01, fullH * 0.5 - r);
     desc = RAPIER.ColliderDesc.capsule(hh, r);
   } else if (shape === 'cone') {
-    const r = Math.max(0.02, part.radius ?? (sz[0] ? sz[0] * 0.5 : 0.3));
-    const hh = Math.max(0.02, (part.height ?? sz[1] ?? 0.6) * 0.5);
+    const r = Math.max(0.02, part.radius ?? he?.[0] ?? (sz[0] ? sz[0] * 0.5 : 0.3));
+    const hh = Math.max(0.02, (part.height ?? (he ? he[1] * 2 : undefined) ?? sz[1] ?? 0.6) * 0.5);
     desc = RAPIER.ColliderDesc.cone(hh, r);
   } else if (shape === 'hull' && part.points && part.points.length >= 4) {
     const arr = part.points instanceof Float32Array ? part.points : new Float32Array(part.points);
     desc = RAPIER.ColliderDesc.convexHull(arr) || RAPIER.ColliderDesc.cuboid(0.3, 0.3, 0.3);
   } else {
-    const hx = Math.max(0.02, part.halfExtents ? part.halfExtents[0] : (sz[0] ?? 0.6) * 0.5);
-    const hy = Math.max(0.02, part.halfExtents ? part.halfExtents[1] : (sz[1] ?? 0.6) * 0.5);
-    const hz = Math.max(0.02, part.halfExtents ? part.halfExtents[2] : (sz[2] ?? 0.6) * 0.5);
+    const hx = Math.max(0.02, he ? he[0] : (sz[0] ?? 0.6) * 0.5);
+    const hy = Math.max(0.02, he ? he[1] : (sz[1] ?? 0.6) * 0.5);
+    const hz = Math.max(0.02, he ? he[2] : (sz[2] ?? 0.6) * 0.5);
     desc = RAPIER.ColliderDesc.cuboid(hx, hy, hz);
   }
 
@@ -269,6 +279,7 @@ export function createPhysicsWorld(options = {}) {
   const contactRing = []; // circular array of contact event records
   const pendingImpactEvents = [];
   const pendingCreatureContacts = [];
+  const pendingStructureImpacts = [];
   const preStepDynVel = new Map();
   let lastTerrainRebuildMs = 0;
   let lastSleepingKey = '';
@@ -325,6 +336,7 @@ export function createPhysicsWorld(options = {}) {
 
     terrainCollider = world.createCollider(hfDesc, terrainBody);
     registerColliderHandle(terrainCollider, { kind: 'terrain', id: 'terrain' });
+    refreshQueryPipeline();
     lastTerrainRebuildMs = performance.now() - t0;
     return lastTerrainRebuildMs;
   }
@@ -875,7 +887,7 @@ export function createPhysicsWorld(options = {}) {
       colliders: cols,
       partSpecs,
       density,
-      mass: body.mass(),
+      mass: Number.isFinite(body.mass()) && body.mass() > 0 ? body.mass() : massKg,
       volume: totalVol,
       halfExtents: { x: maxHx, y: maxHy, z: maxHz },
       navRadius: Math.max(maxHx, maxHz),
@@ -1154,32 +1166,34 @@ export function createPhysicsWorld(options = {}) {
                 const hitRec = dynamicRecords.get(otherMeta.id);
                 if (hitRec && !hitRec.isCarried) {
                   const pre = preStepDynVel.get(hitRec.id);
-                  const lv = hitRec.body.linvel();
-                  const vx = pre ? pre.vx : lv.x;
-                  const vy = pre ? pre.vy : lv.y;
-                  const vz = pre ? pre.vz : lv.z;
+                  const vx = pre ? pre.vx : 0;
+                  const vy = pre ? pre.vy : 0;
+                  const vz = pre ? pre.vz : 0;
                   const speedSq = vx * vx + vy * vy + vz * vz;
-                  const bPos = hitRec.body.translation();
-                  let dirX = cPos.x - bPos.x;
-                  let dirZ = cPos.z - bPos.z;
-                  const dl = Math.hypot(dirX, dirZ) || 1;
-                  dirX /= dl;
-                  dirZ /= dl;
-                  if (pendingCreatureContacts.length >= 64) pendingCreatureContacts.shift();
-                  pendingCreatureContacts.push({
-                    sourceKind: 'dynamic',
-                    id: hitRec.id,
-                    archetype: hitRec.userData?.archetype ?? null,
-                    massKg: hitRec.mass,
-                    speedMps: Math.sqrt(speedSq),
-                    energyJ: 0.5 * hitRec.mass * speedSq,
-                    dirX,
-                    dirZ,
-                    x: bPos.x,
-                    y: bPos.y,
-                    z: bPos.z,
-                    step: stepCount,
-                  });
+                  const speedMps = Math.sqrt(speedSq);
+                  if (speedMps >= 1.2) {
+                    const bPos = hitRec.body.translation();
+                    let dirX = cPos.x - bPos.x;
+                    let dirZ = cPos.z - bPos.z;
+                    const dl = Math.hypot(dirX, dirZ) || 1;
+                    dirX /= dl;
+                    dirZ /= dl;
+                    if (pendingCreatureContacts.length >= 64) pendingCreatureContacts.shift();
+                    pendingCreatureContacts.push({
+                      sourceKind: 'dynamic',
+                      id: hitRec.id,
+                      archetype: hitRec.userData?.archetype ?? null,
+                      massKg: hitRec.mass,
+                      speedMps,
+                      energyJ: 0.5 * hitRec.mass * speedSq,
+                      dirX,
+                      dirZ,
+                      x: bPos.x,
+                      y: bPos.y,
+                      z: bPos.z,
+                      step: stepCount,
+                    });
+                  }
                 }
               } else {
                 const slot = handSlots.get(otherMeta.id);
@@ -1202,6 +1216,45 @@ export function createPhysicsWorld(options = {}) {
                   z: hp.z,
                   step: stepCount,
                 });
+            // Detect dynamic object collisions against destructible built_structure static parts
+            const sMeta = m1.kind === 'static' && m2.kind === 'dynamic'
+              ? m1
+              : (m2.kind === 'static' && m1.kind === 'dynamic' ? m2 : null);
+            const dMeta = sMeta === m1 ? m2 : m1;
+            if (sMeta && dMeta) {
+              const stRec = staticRecords.get(sMeta.id);
+              const dynRecS = dynamicRecords.get(dMeta.id);
+              if (
+                stRec &&
+                dynRecS &&
+                !dynRecS.isCarried &&
+                (stRec.type === 'built_structure' || sMeta.partMeta?.destructible)
+              ) {
+                const pre = preStepDynVel.get(dynRecS.id);
+                const lv = dynRecS.body.linvel();
+                const preVel = pre
+                  ? { x: pre.vx, y: pre.vy, z: pre.vz }
+                  : { x: lv.x, y: lv.y, z: lv.z };
+                const preSpeedSq = preVel.x * preVel.x + preVel.y * preVel.y + preVel.z * preVel.z;
+                const energyJ = 0.5 * dynRecS.mass * preSpeedSq;
+                const dPos = dynRecS.body.translation();
+                if (pendingStructureImpacts.length >= 64) pendingStructureImpacts.shift();
+                pendingStructureImpacts.push({
+                  step: stepCount,
+                  staticId: stRec.id,
+                  partIdx: sMeta.partIdx ?? 0,
+                  partMeta: sMeta.partMeta || stRec.userData || null,
+                  dynId: dynRecS.id,
+                  archetype: dynRecS.userData?.archetype ?? null,
+                  massKg: dynRecS.mass,
+                  preVel,
+                  speedMps: Math.sqrt(preSpeedSq),
+                  energyJ,
+                  position: { x: dPos.x, y: dPos.y, z: dPos.z },
+                  hasContactForce: false,
+                  totalForceMagnitude: 0,
+                  maxForceMagnitude: 0,
+                });
               }
             }
           }
@@ -1211,14 +1264,69 @@ export function createPhysicsWorld(options = {}) {
           const h2 = cfEv.collider2();
           const m1 = colliderHandleToRecord.get(h1) || { kind: 'unknown', id: String(h1) };
           const m2 = colliderHandleToRecord.get(h2) || { kind: 'unknown', id: String(h2) };
+          const totalForce = cfEv.totalForceMagnitude();
+          const maxForce = cfEv.maxForceMagnitude();
           pushContactEvent({
             step: stepCount,
             type: 'force',
             a: m1,
             b: m2,
-            totalForceMagnitude: cfEv.totalForceMagnitude(),
-            maxForceMagnitude: cfEv.maxForceMagnitude(),
+            totalForceMagnitude: totalForce,
+            maxForceMagnitude: maxForce,
           });
+          const sMeta = m1.kind === 'static' && m2.kind === 'dynamic'
+            ? m1
+            : (m2.kind === 'static' && m1.kind === 'dynamic' ? m2 : null);
+          const dMeta = sMeta === m1 ? m2 : m1;
+          if (sMeta && dMeta) {
+            const stRec = staticRecords.get(sMeta.id);
+            const dynRecS = dynamicRecords.get(dMeta.id);
+            if (
+              stRec &&
+              dynRecS &&
+              !dynRecS.isCarried &&
+              (stRec.type === 'built_structure' || sMeta.partMeta?.destructible)
+            ) {
+              let existing = null;
+              for (let k = pendingStructureImpacts.length - 1; k >= 0; k--) {
+                const it = pendingStructureImpacts[k];
+                if (it.step === stepCount && it.staticId === stRec.id && it.dynId === dynRecS.id) {
+                  existing = it;
+                  break;
+                }
+              }
+              if (existing) {
+                existing.hasContactForce = true;
+                existing.totalForceMagnitude = Math.max(existing.totalForceMagnitude, totalForce);
+                existing.maxForceMagnitude = Math.max(existing.maxForceMagnitude, maxForce);
+              } else {
+                const pre = preStepDynVel.get(dynRecS.id);
+                const lv = dynRecS.body.linvel();
+                const preVel = pre
+                  ? { x: pre.vx, y: pre.vy, z: pre.vz }
+                  : { x: lv.x, y: lv.y, z: lv.z };
+                const preSpeedSq = preVel.x * preVel.x + preVel.y * preVel.y + preVel.z * preVel.z;
+                const dPos = dynRecS.body.translation();
+                if (pendingStructureImpacts.length >= 64) pendingStructureImpacts.shift();
+                pendingStructureImpacts.push({
+                  step: stepCount,
+                  staticId: stRec.id,
+                  partIdx: sMeta.partIdx ?? 0,
+                  partMeta: sMeta.partMeta || stRec.userData || null,
+                  dynId: dynRecS.id,
+                  archetype: dynRecS.userData?.archetype ?? null,
+                  massKg: dynRecS.mass,
+                  preVel,
+                  speedMps: Math.sqrt(preSpeedSq),
+                  energyJ: 0.5 * dynRecS.mass * preSpeedSq,
+                  position: { x: dPos.x, y: dPos.y, z: dPos.z },
+                  hasContactForce: true,
+                  totalForceMagnitude: totalForce,
+                  maxForceMagnitude: maxForce,
+                });
+              }
+            }
+          }
         });
       }
     }
@@ -1424,6 +1532,7 @@ export function createPhysicsWorld(options = {}) {
       volume: rec.volume ?? 0,
       halfExtents: rec.halfExtents ? { ...rec.halfExtents } : { x: 0.5, y: 0.5, z: 0.5 },
       isCarried: Boolean(rec.isCarried),
+      isKinematic: typeof rec.body.isKinematic === 'function' ? rec.body.isKinematic() : Boolean(rec.isCarried),
       userData: rec.userData || null,
     };
   }
@@ -1477,6 +1586,16 @@ export function createPhysicsWorld(options = {}) {
       }
     }
     syncSleepingObstaclesSnapshot();
+    return true;
+  }
+
+  function setCreatureCollision(id, enabled) {
+    const rec = dynamicRecords.get(id);
+    if (!rec) return false;
+    const nextGroup = enabled ? GROUPS_DYNAMIC : GROUPS_CARRIED;
+    for (const c of rec.colliders) {
+      c.setCollisionGroups(nextGroup);
+    }
     return true;
   }
 
@@ -1951,6 +2070,7 @@ export function createPhysicsWorld(options = {}) {
     contactRing.length = 0;
     pendingImpactEvents.length = 0;
     pendingCreatureContacts.length = 0;
+    pendingStructureImpacts.length = 0;
     preStepDynVel.clear();
     lastSleepingKey = '';
     cachedSleepingObstacles = [];
@@ -1970,6 +2090,7 @@ export function createPhysicsWorld(options = {}) {
     contactRing.length = 0;
     pendingImpactEvents.length = 0;
     pendingCreatureContacts.length = 0;
+    pendingStructureImpacts.length = 0;
     preStepDynVel.clear();
     terrainCollider = null;
     terrainBody = null;
@@ -2003,6 +2124,7 @@ export function createPhysicsWorld(options = {}) {
     getLastTerrainRebuildMs: () => lastTerrainRebuildMs,
     consumeImpactEvents: () => pendingImpactEvents.splice(0, pendingImpactEvents.length),
     consumeCreatureContacts: () => pendingCreatureContacts.splice(0, pendingCreatureContacts.length),
+    consumeStructureImpacts: () => pendingStructureImpacts.splice(0, pendingStructureImpacts.length),
     buildStaticObjectColliders,
     addStatic,
     addDynamic,
@@ -2013,6 +2135,7 @@ export function createPhysicsWorld(options = {}) {
     applyImpulse,
     setVelocity,
     setKinematic,
+    setCreatureCollision,
     setNextKinematicTransform,
     resolveCreatureMovement,
     syncCreatureTransform,

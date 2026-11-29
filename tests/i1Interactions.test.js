@@ -33,6 +33,7 @@ function buildWorldAdapter(terrain, placement) {
     sampleNormal: (x, z) => terrain.sampleNormal(x, z),
     slopeAt: (x, z) => terrain.slopeAt(x, z),
     slopeDegreesAt: (x, z) => terrain.slopeDegreesAt(x, z),
+    navigation: placement.navigation,
     isWalkable: (x, z, allowScramble = false) =>
       placement.navigation.isTraversable(x, z, { allowScramble }),
   };
@@ -183,8 +184,13 @@ test('I1.2 Terrain Edits: dig craters, heightAccess/Rapier/nav parity, 30-edit b
   edits.clearAll();
   assert.equal(edits.getEditCount(), 0);
   assert.ok(Math.abs(terrain.heightAccess.getHeight(spot.x, spot.z) - rawCenter) < 1e-5);
-  const postClearRay = physics.raycast({ x: spot.x, y: rawCenter + 6, z: spot.z }, { x: 0, y: -1, z: 0 }, 15);
-  assert.ok(Math.abs(postClearRay.point.y - rawCenter) < 0.015);
+  const postClearRay = physics.raycast(
+    { x: spot.x, y: rawCenter + 6, z: spot.z },
+    { x: 0, y: -1, z: 0 },
+    15,
+    { ignoreCreature: true, ignoreDynamic: true, ignoreHand: true }
+  );
+  assert.ok(postClearRay && Math.abs(postClearRay.point.y - rawCenter) < 0.015);
 
   // Impact energy threshold > 20 kJ: piano (350 kg from 40 m ~137 kJ) vs rubber ball (1.5 kg ~0.5 kJ)
   assert.equal(computeImpactCraterParams(12), null);
@@ -398,11 +404,23 @@ test('I1.3 All 8 Object Skills, Carry Sync (<=3cm over 10m), Precondition Failur
   physics.remove(threatId);
   stepSim(3.6); // recover if knocked down
 
+  function stepUntilIdle(maxSeconds = 16) {
+    const maxSteps = Math.round(maxSeconds * 60);
+    for (let i = 0; i < maxSteps && !executor.isIdle(); i++) {
+      reactions.step(1 / 60);
+      if (!reactions.isLocked()) executor.step(1 / 60);
+      ctrl.step(1 / 60);
+      executor.syncCarriedBody(1 / 60);
+      physics.step(1 / 60);
+      spawner.step(1 / 60);
+    }
+  }
+
   // Test push crate (moves) vs push boulder ("can't budge")
   const crateBefore = { ...physics.getTransform(crateId).position };
   const pushCrate = executor.startSkill('push', { object: crateId });
   assert.equal(pushCrate.ok, true);
-  stepSim(8);
+  stepUntilIdle(18);
   const crateAfter = physics.getTransform(crateId).position;
   const crateDisp = Math.hypot(crateAfter.x - crateBefore.x, crateAfter.z - crateBefore.z);
   console.log(`[I1.3 Push] crate displacement=${crateDisp.toFixed(2)}m`);
@@ -410,23 +428,37 @@ test('I1.3 All 8 Object Skills, Carry Sync (<=3cm over 10m), Precondition Failur
 
   const pushHeavy = executor.startSkill('push', { object: boulderId });
   assert.equal(pushHeavy.ok, true);
-  stepSim(8);
+  stepUntilIdle(16);
   const heavyOutcome = executor.getLastOutcomes().at(-1);
   assert.equal(heavyOutcome.status, 'failed');
   assert.equal(heavyOutcome.reason, "can't budge");
 
-  // Test sit_on bench
+  // Stamp sleeping dynamic obstacles into navigation grid (reproducing live main.js loop)
+  if (typeof placement.navigation.setDynamicObstacles === 'function') {
+    const dynObs = executor.listDynamicObjects().map((s) => ({
+      id: s.id,
+      x: s.position.x,
+      z: s.position.z,
+      halfX: s.halfExtents?.x ?? 0.5,
+      halfZ: s.halfExtents?.z ?? 0.5,
+      radius: Math.max(s.halfExtents?.x ?? 0.4, s.halfExtents?.z ?? 0.4),
+      rotY: 0,
+    }));
+    placement.navigation.setDynamicObstacles(dynObs);
+  }
+
+  // Test sit_on bench (even while bench is stamped in navigation dynamicObstacles)
   const sitRes = executor.startSkill('sit_on', { object: benchId, seconds: 3.5 });
   assert.equal(sitRes.ok, true);
-  stepSim(9);
+  stepUntilIdle(16);
   assert.equal(executor.getPostureState(), 'sitting');
   assert.equal(executor.getLastOutcomes().at(-1).status, 'done');
 
   // Stand back up and test climb_onto crate
   assert.equal(executor.startSkill('stand', {}).ok, true);
-  stepSim(1.5);
+  stepUntilIdle(4);
   assert.equal(executor.startSkill('climb_onto', { object: crateId }).ok, true);
-  stepSim(7);
+  stepUntilIdle(16);
   assert.equal(executor.getPostureState(), 'perched');
 
   physics.dispose();

@@ -267,6 +267,38 @@ export function createTerrainEditsManager({
     );
   }
 
+  function addBerm({
+    x,
+    z,
+    radius = 0.9,
+    height = 0.34,
+    forceRebuild = true,
+  }) {
+    if (!Number.isFinite(x) || !Number.isFinite(z)) {
+      return { ok: false, reason: 'invalid_coordinates' };
+    }
+    const rawH = heightAccess.getHeight(x, z);
+    if (rawH < (heightAccess.waterLevel ?? 0) + 0.15) {
+      return { ok: false, reason: 'underwater' };
+    }
+    const baseH = heightAccess.sampleRawHeight(x, z);
+    const curDelta = rawH - baseH;
+    if (curDelta >= 0.78) {
+      return { ok: false, reason: 'max_height_reached' };
+    }
+    const absH = clamp(Math.abs(height), 0.1, 0.75);
+    return applyEditEntry(
+      {
+        kind: 'berm',
+        x,
+        z,
+        radius,
+        delta: absH,
+      },
+      { forceRebuild }
+    );
+  }
+
   function clearAll() {
     if (edits.length === 0) return { ok: true, cleared: 0 };
     let bounds = null;
@@ -293,6 +325,7 @@ export function createTerrainEditsManager({
 
   return {
     addDig,
+    addBerm,
     addImpactCrater,
     addHandPoke,
     flushPendingPhysicsRebuild,
